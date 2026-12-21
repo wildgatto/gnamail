@@ -59,6 +59,10 @@
   - `src-tauri/icons/` & `src-tauri/tauri.conf.json`: generated 1024x1024 icon via Python and ran `cargo tauri icon`; configured `bundle.icon`, `bundle.category` (`"Productivity"`), `productName` (`"GnaMail"` for RPM compatibility; window title remains `"GnáMail"`), and `bundle.linux.rpm.depends` (`["webkit2gtk4.1", "libsecret"]`).
   - `packaging/arch/PKGBUILD`: Arch/CachyOS build recipe installing `/usr/bin/gnamail`, icons, and `.desktop` entry with `Categories=Network;Email;`.
   - `.github/workflows/release.yml`: GitHub Actions release matrix (`ubuntu-24.04` `.rpm`/`.AppImage`, `macos-latest` `.dmg`) triggered on `v*` tags or `workflow_dispatch`.
+- Fixed visual/CI blockers and pre-macOS polish:
+  - Tailwind CSS v4: replaced unused `autoprefixer`/`postcss` with `@tailwindcss/vite` in `package.json`, `package-lock.json`, and `vite.config.ts` (`plugins: [react(), tailwindcss()]`). Verified `npm ci && npm run build` passes with zero CSS warnings and `grid-cols` compiled into `dist/assets/*.css`.
+  - App icon: regenerated `src-tauri/icons/icon-source.png` (1024x1024) with an anti-aliased, right-side-up envelope (top flap V pointing downward) and re-ran `cargo tauri icon`.
+  - Pre-macOS & CachyOS polish: `commands::save_purelymail_credentials` now verifies `connect_and_login` *before* saving to keyring; `src/App.tsx` handles both `Delete` and `Backspace` for macOS keyboards; `packaging/arch/PKGBUILD` license updated to `GPL-3.0-or-later`.
 - Local release bundles built with `NO_STRIP=true cargo tauri build --bundles rpm,appimage`:
   - `src-tauri/target/release/bundle/rpm/GnaMail-0.1.0-1.x86_64.rpm` (6.90 MiB)
   - `src-tauri/target/release/bundle/appimage/GnaMail_0.1.0_amd64.AppImage` (85.99 MiB)

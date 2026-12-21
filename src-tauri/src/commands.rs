@@ -56,7 +56,20 @@ pub async fn save_purelymail_credentials(
     email: String,
     app_password: String,
 ) -> Result<(), String> {
-    pimalaya_client::save_purelymail_credentials(&email, &app_password)
+    let trimmed_email = email.trim().to_string();
+    if trimmed_email.is_empty() || app_password.is_empty() {
+        return Err("Email and app password are required.".to_string());
+    }
+    let test_creds = pimalaya_client::PurelymailCredentials {
+        email: trimmed_email.clone(),
+        app_password: app_password.clone(),
+    };
+    let mut session = pimalaya_client::connect_and_login(&test_creds)
+        .await
+        .map_err(|e| format!("Login verification failed: {}", e))?;
+    let _ = session.logout().await;
+
+    pimalaya_client::save_purelymail_credentials(&trimmed_email, &app_password)
         .map_err(|e| e.to_string())?;
     let db = Arc::clone(&state.0);
     sync_worker::sync_once(&app, &db).await

@@ -220,7 +220,10 @@ export function App() {
         setSelectedMessageId(messages[nextIdx].id);
       } else if (e.key === "r" && selectedMessage) {
         showToast(`Reply stub: ${selectedMessage.subject}`);
-      } else if (e.key === "Delete" && selectedMessage) {
+      } else if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        selectedMessage
+      ) {
         showToast(`Delete stub: UID #${selectedMessage.uid}`);
       }
     };
