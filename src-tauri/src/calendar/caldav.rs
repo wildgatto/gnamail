@@ -288,28 +288,11 @@ pub async fn create_event_local_and_remote(
     all_day: bool,
     db: &Arc<Mutex<Connection>>,
 ) -> Result<CalendarEventRecord, String> {
-    let uid = format!("gnamail-{}@local", now_unix());
+    let mut uid = format!("gnamail-{}@local", now_unix());
+    let mut etag: Option<String> = None;
 
-    let id = {
-        let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-        queries::upsert_calendar_event(
-            &conn,
-            account.id,
-            &uid,
-            "primary",
-            summary,
-            description,
-            location,
-            start_utc,
-            end_utc,
-            all_day,
-            None,
-            None,
-        )
-        .map_err(|e| e.to_string())?
-    };
-
-    // Best-effort remote push.
+    // Best-effort remote push. For Google Calendar, use the server-assigned `id`
+    // as `uid` before inserting locally so subsequent syncs don't create duplicates.
     if account.provider == "gmail" {
         if let Some(token) = google_access_token {
             let start_obj = if all_day {
@@ -329,14 +312,49 @@ pub async fn create_event_local_and_remote(
                 "start": start_obj,
                 "end": end_obj,
             });
-            let _ = Client::new()
+            if let Ok(resp) = Client::new()
                 .post(GOOGLE_CALENDAR_EVENTS_URL)
                 .bearer_auth(token)
                 .json(&payload)
                 .send()
-                .await;
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<serde_json::Value>().await {
+                        if let Some(remote_id) = body.get("id").and_then(|v| v.as_str()) {
+                            if !remote_id.is_empty() {
+                                uid = remote_id.to_string();
+                            }
+                        }
+                        if let Some(remote_etag) = body.get("etag").and_then(|v| v.as_str()) {
+                            etag = Some(remote_etag.to_string());
+                        }
+                    }
+                }
+            }
         }
-    } else if !account.caldav_url.trim().is_empty() {
+    }
+
+    let id = {
+        let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::upsert_calendar_event(
+            &conn,
+            account.id,
+            &uid,
+            "primary",
+            summary,
+            description,
+            location,
+            start_utc,
+            end_utc,
+            all_day,
+            None,
+            etag.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    if account.provider != "gmail" && !account.caldav_url.trim().is_empty() {
         if let Some(password) = imap_password {
             let base = account.caldav_url.trim().trim_end_matches('/');
             let event_url = format!("{}/{}.ics", base, uid);
@@ -371,6 +389,6 @@ pub async fn create_event_local_and_remote(
         end_utc: end_utc.to_string(),
         all_day,
         rrule: None,
-        etag: None,
+        etag,
     })
 }

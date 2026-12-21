@@ -43,6 +43,7 @@ pub fn run() {
             let tray_db = Arc::clone(&db_arc);
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .tooltip("GnáMail")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {

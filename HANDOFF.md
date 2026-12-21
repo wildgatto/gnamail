@@ -114,6 +114,11 @@
   - `src-tauri/src/mail/sync_worker.rs`: guarded startup sync with `INITIAL_SYNC_DONE` (`AtomicBool`) so subsequent `inbox` syncs with `new_messages > 0` emit native OS notifications without startup spam.
   - `src-tauri/src/db/schema.rs`, `queries.rs`, `commands.rs`, & `lib.rs`: added idempotent `accounts.signature` migration and exposed `update_account_settings`.
   - `src/components/Settings/SettingsModal.tsx`, `src/components/Sidebar/Sidebar.tsx`, & `src/App.tsx`: added `SettingsModal` (System/Light/Dark theme persisted in `localStorage`, inline account editing for Display Name / SMTP / CalDAV / Signature, and Remove Account with confirmation), added **Sync** and **Settings** buttons to the sidebar header, and appended account signatures in `Composer`.
+- Pre-release fixes for v0.1.0:
+  - `src/index.css`: added `@custom-variant dark (&:where(.dark, .dark *));` so Tailwind CSS v4 class-based dark mode obeys the Settings modal's System / Light / Dark switcher.
+  - `src-tauri/src/calendar/caldav.rs`: `create_event_local_and_remote` now POSTs to Google Calendar first and uses the returned JSON `id` (and `etag`) as the local SQLite `uid` (falling back to `gnamail-<ts>@local` if offline), preventing duplicate events on sync.
+  - `src/App.tsx`: `ContactsView`'s `onSendEmail` handler now appends the default account's signature (`\n\n--\n${sig}`).
+  - `src-tauri/src/lib.rs`: added `.show_menu_on_left_click(false)` on `TrayIconBuilder` so left-click toggles the window and right-click opens the tray menu.
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 
 ## Google Cloud Console Setup (Gmail OAuth2 Local Testing)

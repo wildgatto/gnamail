@@ -676,13 +676,14 @@ export function App() {
                 showToast("Add an account first to send email");
                 return;
               }
+              const sig = accounts[0].signature?.trim();
               setComposerDraft({
                 accountId: accounts[0].id,
                 to: email,
                 cc: "",
                 bcc: "",
                 subject: "",
-                bodyText: "",
+                bodyText: sig ? `\n\n--\n${sig}` : "",
                 modeLabel: "New Message",
               });
             }}
