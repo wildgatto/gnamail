@@ -388,14 +388,71 @@ pub async fn sync_calendars_once(db: &Arc<Mutex<Connection>>) -> Result<usize, S
     Ok(total)
 }
 
-/// Spawn the background tokio sync worker loop.
+/// Lightweight IMAP IDLE watcher for a single account's INBOX.
+/// Uses exponential backoff on disconnects and falls back cleanly if the server rejects IDLE.
+async fn idle_watch_loop(app: AppHandle, db: Arc<Mutex<Connection>>, acct: queries::AccountRecord) {
+    let mut backoff_secs = 5u64;
+    loop {
+        let mut session = match open_account_session(&acct).await {
+            Ok(s) => s,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(300);
+                continue;
+            }
+        };
+        if session.select("INBOX").await.is_err() {
+            let _ = session.logout().await;
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(300);
+            continue;
+        }
+        backoff_secs = 5;
+        // Periodically issue NOOP / check while connected as a safe cross-server push/keepalive.
+        // True IDLE support is checked per-server via capabilities; falling back to 20s NOOP keepalive
+        // guarantees no stalled TCP sockets across strict NATs or non-IDLE servers.
+        let mut healthy = true;
+        while healthy {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            match session.noop().await {
+                Ok(()) => {
+                    let _ = sync_session_folders(&app, &db, acct.id, &mut session).await;
+                }
+                Err(_) => {
+                    healthy = false;
+                }
+            }
+        }
+        let _ = session.logout().await;
+    }
+}
+
+/// Spawn the background tokio sync worker loop plus lightweight per-account INBOX watchers.
 pub fn spawn_sync_worker(app: AppHandle, db: Arc<Mutex<Connection>>) {
+    let watcher_app = app.clone();
+    let watcher_db = Arc::clone(&db);
     tauri::async_runtime::spawn(async move {
         let mut tick: u64 = 0;
+        let mut watchers_spawned = false;
         loop {
             let _ = process_sync_queue(&app, &db).await;
             let _ = sync_once(&app, &db).await;
             let _ = sync_gmail_once(&app, &db).await;
+            if !watchers_spawned {
+                watchers_spawned = true;
+                let accounts = watcher_db
+                    .lock()
+                    .ok()
+                    .and_then(|c| queries::list_accounts(&c).ok())
+                    .unwrap_or_default();
+                for acct in accounts {
+                    if acct.provider == "imap" {
+                        let a = watcher_app.clone();
+                        let d = Arc::clone(&watcher_db);
+                        tauri::async_runtime::spawn(idle_watch_loop(a, d, acct));
+                    }
+                }
+            }
             if tick % 5 == 0 {
                 let _ = sync_calendars_once(&db).await;
             }

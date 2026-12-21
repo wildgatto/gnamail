@@ -20,6 +20,10 @@ import {
   SettingsModal,
   type ThemeMode,
 } from "./components/Settings/SettingsModal";
+import {
+  CommandPalette,
+  type PaletteAction,
+} from "./components/CommandPalette/CommandPalette";
 
 const PAGE_LIMIT = 50;
 
@@ -91,7 +95,17 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [composerDraft, setComposerDraft] = useState<ComposerDraft | null>(null);
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [showPalette, setShowPalette] = useState<boolean>(false);
   const [syncing, setSyncing] = useState<boolean>(false);
+  const [undoSendDelaySec, setUndoSendDelaySec] = useState<number>(() => {
+    const raw = window.localStorage.getItem("gnamail.undoSendDelaySec");
+    const n = raw !== null ? Number(raw) : 5;
+    return n === 0 || n === 5 || n === 10 ? n : 5;
+  });
+
+  useEffect(() => {
+    window.localStorage.setItem("gnamail.undoSendDelaySec", String(undoSendDelaySec));
+  }, [undoSendDelaySec]);
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = window.localStorage.getItem("gnamail.theme");
     return saved === "light" || saved === "dark" || saved === "system"
@@ -607,6 +621,11 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowPalette((prev) => !prev);
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const inInput =
         target?.tagName === "INPUT" ||
@@ -849,6 +868,8 @@ export function App() {
           onChangeTheme={setTheme}
           alwaysLoadRemoteImages={alwaysLoadRemoteImages}
           onChangeAlwaysLoadRemoteImages={setAlwaysLoadRemoteImages}
+          undoSendDelaySec={undoSendDelaySec}
+          onChangeUndoSendDelaySec={setUndoSendDelaySec}
           onClose={() => setShowSettings(false)}
           onAccountsChanged={async () => {
             await loadAccounts();
@@ -857,6 +878,89 @@ export function App() {
           onToast={showToast}
         />
       )}
+
+      <CommandPalette
+        open={showPalette}
+        onClose={() => setShowPalette(false)}
+        actions={useMemo<PaletteAction[]>(() => {
+          const items: PaletteAction[] = [
+            { id: "nav-mail", label: "Go to Mail", group: "Navigation", onRun: () => setActiveSection("mail") },
+            { id: "nav-calendar", label: "Go to Calendar", group: "Navigation", onRun: () => setActiveSection("calendar") },
+            { id: "nav-contacts", label: "Go to Contacts", group: "Navigation", onRun: () => setActiveSection("contacts") },
+            { id: "compose", label: "Compose New Message", group: "Actions", shortcut: "c", onRun: openComposer },
+            {
+              id: "sync",
+              label: "Sync Now",
+              group: "Actions",
+              onRun: () => {
+                setSyncing(true);
+                invoke("trigger_sync")
+                  .then(async () => {
+                    await loadFolders();
+                    showToast("Sync complete");
+                  })
+                  .catch((err) => setError(String(err)))
+                  .finally(() => setSyncing(false));
+              },
+            },
+            { id: "settings", label: "Open Settings", group: "Actions", onRun: () => setShowSettings(true) },
+            {
+              id: "unified-inbox",
+              label: "Unified Inbox",
+              group: "Folders",
+              onRun: () => {
+                setActiveSection("mail");
+                setSelectedFolder("UNIFIED_INBOX");
+              },
+            },
+          ];
+          if (selectedMessage) {
+            items.push(
+              {
+                id: "msg-archive",
+                label: "Archive Selected Message",
+                group: "Message",
+                shortcut: "e",
+                onRun: () => void handleArchiveMessage(selectedMessage.id),
+              },
+              {
+                id: "msg-delete",
+                label: isTrashFolder ? "Delete Selected Forever" : "Delete Selected Message",
+                group: "Message",
+                shortcut: "Del",
+                onRun: () => void handleDeleteMessage(selectedMessage.id),
+              },
+              {
+                id: "msg-flag",
+                label: selectedMessage.is_flagged ? "Unflag Selected Message" : "Flag Selected Message",
+                group: "Message",
+                onRun: () => void handleToggleFlag(selectedMessage.id, !selectedMessage.is_flagged),
+              }
+            );
+          }
+          for (const f of folders) {
+            items.push({
+              id: `folder-${f.id}`,
+              label: f.name,
+              group: f.account_email,
+              onRun: () => {
+                setActiveSection("mail");
+                setSelectedFolder(f.id);
+              },
+            });
+          }
+          return items;
+        }, [
+          folders,
+          selectedMessage,
+          isTrashFolder,
+          openComposer,
+          loadFolders,
+          handleArchiveMessage,
+          handleDeleteMessage,
+          handleToggleFlag,
+        ])}
+      />
 
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">

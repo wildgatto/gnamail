@@ -44,6 +44,7 @@ export interface CachedMessage {
   account_id: number;
   folder_id: number;
   uid: number;
+  thread_id?: string | null;
   subject: string;
   from_addr: string;
   date_utc: string;
@@ -51,6 +52,18 @@ export interface CachedMessage {
   is_read: boolean;
   is_flagged: boolean;
   has_attachments: boolean;
+}
+
+export interface DraftRecord {
+  id: number;
+  account_id: number;
+  to_addr: string;
+  cc_addr: string;
+  bcc_addr: string;
+  subject: string;
+  body_text: string;
+  body_html: string | null;
+  updated_at: string;
 }
 
 export interface SearchResult {

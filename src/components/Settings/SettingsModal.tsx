@@ -10,6 +10,8 @@ interface SettingsModalProps {
   onChangeTheme: (theme: ThemeMode) => void;
   alwaysLoadRemoteImages: boolean;
   onChangeAlwaysLoadRemoteImages: (value: boolean) => void;
+  undoSendDelaySec: number;
+  onChangeUndoSendDelaySec: (seconds: number) => void;
   onClose: () => void;
   onAccountsChanged: () => Promise<void>;
   onToast: (msg: string) => void;
@@ -201,6 +203,8 @@ export function SettingsModal({
   onChangeTheme,
   alwaysLoadRemoteImages,
   onChangeAlwaysLoadRemoteImages,
+  undoSendDelaySec,
+  onChangeUndoSendDelaySec,
   onClose,
   onAccountsChanged,
   onToast,
@@ -239,6 +243,28 @@ export function SettingsModal({
                   }`}
                 >
                   {mode}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <section>
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Undo Send Delay
+            </h3>
+            <div className="flex gap-2">
+              {[0, 5, 10].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => onChangeUndoSendDelaySec(sec)}
+                  className={`flex-1 rounded border px-3 py-1.5 text-xs font-medium ${
+                    undoSendDelaySec === sec
+                      ? "border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-200"
+                      : "border-slate-300 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {sec === 0 ? "Off (0s)" : `${sec}s`}
                 </button>
               ))}
             </div>

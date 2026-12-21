@@ -894,3 +894,184 @@ pub fn update_account_settings(
     .map_err(|e| e.to_string())?;
     Ok(updated > 0)
 }
+
+#[tauri::command]
+pub fn get_thread_messages(
+    state: State<'_, DbState>,
+    thread_id: String,
+) -> Result<Vec<CachedMessage>, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::get_thread_messages(&conn, &thread_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_drafts(
+    state: State<'_, DbState>,
+    account_id: Option<i64>,
+) -> Result<Vec<queries::DraftRecord>, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::list_drafts(&conn, account_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_draft(
+    state: State<'_, DbState>,
+    draft_id: Option<i64>,
+    account_id: i64,
+    to_addr: String,
+    cc_addr: String,
+    bcc_addr: String,
+    subject: String,
+    body_text: String,
+    body_html: Option<String>,
+) -> Result<i64, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::save_draft(
+        &conn,
+        draft_id,
+        account_id,
+        &to_addr,
+        &cc_addr,
+        &bcc_addr,
+        &subject,
+        &body_text,
+        body_html.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_draft(state: State<'_, DbState>, draft_id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::delete_draft(&conn, draft_id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn move_message_to_folder(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    message_id: i64,
+    target_folder_id: i64,
+) -> Result<(), String> {
+    {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::move_message_to_folder(&conn, message_id, target_folder_id)
+            .map_err(|e| e.to_string())?;
+    }
+    sync_worker::kick_sync_queue(app, Arc::clone(&state.0));
+    Ok(())
+}
+
+async fn open_imap_session_for_account(acct: &AccountRecord) -> Result<pimalaya_client::ImapSession, String> {
+    match acct.provider.as_str() {
+        "imap" => {
+            let password = pimalaya_client::load_imap_password(&acct.email).map_err(|e| e.to_string())?;
+            let creds = ImapCredentials {
+                email: acct.email.clone(),
+                password,
+                host: acct.imap_host.clone(),
+                port: acct.imap_port,
+            };
+            pimalaya_client::connect_and_login(&creds).await.map_err(|e| e.to_string())
+        }
+        "gmail" => {
+            let (email, access_token) = auth_oauth::ensure_valid_access_token().await.map_err(|e| e.to_string())?;
+            let payload = auth_oauth::build_xoauth2_payload(&email, &access_token);
+            pimalaya_client::connect_xoauth2(auth_oauth::GMAIL_IMAP_HOST, auth_oauth::GMAIL_IMAP_PORT, payload)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unsupported provider: {}", other)),
+    }
+}
+
+#[tauri::command]
+pub async fn create_folder(
+    state: State<'_, DbState>,
+    account_id: i64,
+    name: String,
+) -> Result<i64, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Folder name cannot be empty.".into());
+    }
+    let acct = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| "Account not found.".to_string())?
+    };
+    let mut session = open_imap_session_for_account(&acct).await?;
+    let res = pimalaya_client::create_folder_on_session(&mut session, trimmed).await;
+    let _ = session.logout().await;
+    res.map_err(|e| e.to_string())?;
+
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::upsert_folder(&conn, account_id, trimmed, "custom", None, 0)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn rename_folder(
+    state: State<'_, DbState>,
+    folder_id: i64,
+    new_name: String,
+) -> Result<(), String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("Folder name cannot be empty.".into());
+    }
+    let (folder, acct) = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let folder = queries::get_folder_by_id(&conn, folder_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Folder not found.".to_string())?;
+        let acct = queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == folder.account_id)
+            .ok_or_else(|| "Account not found.".to_string())?;
+        (folder, acct)
+    };
+    let mut session = open_imap_session_for_account(&acct).await?;
+    let res = pimalaya_client::rename_folder_on_session(&mut session, &folder.name, trimmed).await;
+    let _ = session.logout().await;
+    res.map_err(|e| e.to_string())?;
+
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::rename_folder_local(&conn, folder_id, trimmed).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_folder(
+    state: State<'_, DbState>,
+    folder_id: i64,
+) -> Result<(), String> {
+    let (folder, acct) = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let folder = queries::get_folder_by_id(&conn, folder_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Folder not found.".to_string())?;
+        if folder.role != "custom" {
+            return Err("System folders cannot be deleted.".into());
+        }
+        let acct = queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == folder.account_id)
+            .ok_or_else(|| "Account not found.".to_string())?;
+        (folder, acct)
+    };
+    let mut session = open_imap_session_for_account(&acct).await?;
+    let res = pimalaya_client::delete_folder_on_session(&mut session, &folder.name).await;
+    let _ = session.logout().await;
+    res.map_err(|e| e.to_string())?;
+
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::delete_folder_local(&conn, folder_id).map_err(|e| e.to_string())?;
+    Ok(())
+}

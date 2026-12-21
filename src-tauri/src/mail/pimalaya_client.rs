@@ -52,6 +52,7 @@ pub struct FolderInfo {
 pub struct EnvelopeSummary {
     pub uid: u32,
     pub message_id: Option<String>,
+    pub thread_id: Option<String>,
     pub subject: String,
     pub from_addr: String,
     pub to_addr: String,
@@ -284,11 +285,27 @@ pub async fn fetch_envelopes_page_on_session(
             let uid = fetch.uid?;
             let is_read = fetch.flags().any(|f| matches!(f, Flag::Seen));
 
-            let (message_id, subject, from_addr, to_addr, date_utc) =
+            let (message_id, thread_id, subject, from_addr, to_addr, date_utc) =
                 if let Some(header_bytes) = fetch.header() {
                     if let Some(msg) = parser.parse(header_bytes) {
                         let mid = msg.message_id().map(|s| s.to_string());
                         let subj = msg.subject().unwrap_or("(No Subject)").to_string();
+                        let refs_str = msg
+                            .references()
+                            .as_text_list()
+                            .map(|l| l.join(" "))
+                            .or_else(|| msg.references().as_text().map(|s| s.to_string()));
+                        let reply_str = msg
+                            .in_reply_to()
+                            .as_text_list()
+                            .map(|l| l.join(" "))
+                            .or_else(|| msg.in_reply_to().as_text().map(|s| s.to_string()));
+                        let tid = Some(crate::mail::threading::compute_thread_id(
+                            refs_str.as_deref(),
+                            reply_str.as_deref(),
+                            &subj,
+                            mid.as_deref(),
+                        ));
                         let from = msg
                             .from()
                             .and_then(|addr| addr.first())
@@ -310,9 +327,10 @@ pub async fn fetch_envelopes_page_on_session(
                             })
                             .unwrap_or_default();
                         let date = msg.date().map(|d| d.to_rfc3339()).unwrap_or_default();
-                        (mid, subj, from, to, date)
+                        (mid, tid, subj, from, to, date)
                     } else {
                         (
+                            None,
                             None,
                             "(Unparseable)".to_string(),
                             "(Unknown)".to_string(),
@@ -322,6 +340,7 @@ pub async fn fetch_envelopes_page_on_session(
                     }
                 } else {
                     (
+                        None,
                         None,
                         "(No Header)".to_string(),
                         "(Unknown)".to_string(),
@@ -333,6 +352,7 @@ pub async fn fetch_envelopes_page_on_session(
             Some(EnvelopeSummary {
                 uid,
                 message_id,
+                thread_id,
                 subject,
                 from_addr,
                 to_addr,
@@ -515,6 +535,37 @@ pub async fn fetch_message_body(
     let res = fetch_message_body_on_session(&mut session, folder, uid).await;
     let _ = session.logout().await;
     res
+}
+
+pub async fn create_folder_on_session(
+    session: &mut ImapSession,
+    name: &str,
+) -> Result<(), MailError> {
+    session
+        .create(name)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP CREATE '{}' failed: {}", name, e)))
+}
+
+pub async fn rename_folder_on_session(
+    session: &mut ImapSession,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), MailError> {
+    session
+        .rename(old_name, new_name)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP RENAME '{}' -> '{}' failed: {}", old_name, new_name, e)))
+}
+
+pub async fn delete_folder_on_session(
+    session: &mut ImapSession,
+    name: &str,
+) -> Result<(), MailError> {
+    session
+        .delete(name)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP DELETE '{}' failed: {}", name, e)))
 }
 
 pub async fn set_flags_on_session(

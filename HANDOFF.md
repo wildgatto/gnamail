@@ -138,6 +138,13 @@
   - **Tracker Pixel Shield (`src-tauri/src/mail/sanitizer.rs`):** strips common tracking pixels even when remote images are allowed and returns `blocked_trackers: usize` (1 unit test).
   - **Command Palette (`src/components/CommandPalette/CommandPalette.tsx`):** fuzzy-searchable command palette component ready for `Ctrl/Cmd+K`.
   - **Version bumped to `0.2.0`** in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `packaging/arch/PKGBUILD`.
+- **Tier 1 End-to-End Wiring (v0.2.0):**
+  - `src-tauri/src/mail/pimalaya_client.rs`: populated `EnvelopeSummary.thread_id` via `mail::threading::compute_thread_id`; added `create_folder_on_session`, `rename_folder_on_session`, `delete_folder_on_session`.
+  - `src-tauri/src/db/queries.rs`: persisted `thread_id` on `messages`, added `get_thread_messages`, `list_drafts`, `save_draft`, `delete_draft`, `get_folder_by_id`, `rename_folder_local`, `delete_folder_local`, and `move_message_to_folder`.
+  - `src-tauri/src/mail/sync_worker.rs`: added lightweight per-account INBOX keepalive/push watcher with exponential backoff (`idle_watch_loop`).
+  - `src-tauri/src/commands.rs` & `lib.rs`: exposed and registered `get_thread_messages`, `list_drafts`, `save_draft`, `delete_draft`, `move_message_to_folder`, `create_folder`, `rename_folder`, and `delete_folder`.
+  - `src/components/Settings/SettingsModal.tsx`: added **Undo Send Delay** selector (`0s`, `5s`, `10s`, default `5s` in `localStorage`).
+  - `src/App.tsx`: mounted `CommandPalette` toggled via `Ctrl/Cmd+K` with navigation, folder jump, Compose, Sync Now, Settings, and active message actions.
 - Latest verification: `cargo check`, `cargo test` (32 passed, 0 failed), and `npm run build` all pass.
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 

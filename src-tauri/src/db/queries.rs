@@ -52,6 +52,7 @@ pub struct CachedMessage {
     pub account_id: i64,
     pub folder_id: i64,
     pub uid: u32,
+    pub thread_id: Option<String>,
     pub subject: String,
     pub from_addr: String,
     pub date_utc: String,
@@ -59,6 +60,19 @@ pub struct CachedMessage {
     pub is_read: bool,
     pub is_flagged: bool,
     pub has_attachments: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftRecord {
+    pub id: i64,
+    pub account_id: i64,
+    pub to_addr: String,
+    pub cc_addr: String,
+    pub bcc_addr: String,
+    pub subject: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,10 +493,11 @@ pub fn upsert_envelope(
 
     conn.execute(
         r#"
-        INSERT INTO messages (account_id, folder_id, uid, message_id, subject, from_addr, to_addr, date_utc, is_read)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        INSERT INTO messages (account_id, folder_id, uid, message_id, thread_id, subject, from_addr, to_addr, date_utc, is_read)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
         ON CONFLICT(account_id, folder_id, uid) DO UPDATE SET
             message_id = COALESCE(excluded.message_id, messages.message_id),
+            thread_id = COALESCE(excluded.thread_id, messages.thread_id),
             subject = excluded.subject,
             from_addr = excluded.from_addr,
             to_addr = excluded.to_addr,
@@ -494,6 +509,7 @@ pub fn upsert_envelope(
             folder_id,
             env.uid as i64,
             env.message_id,
+            env.thread_id,
             env.subject,
             env.from_addr,
             env.to_addr,
@@ -564,7 +580,7 @@ pub fn get_unified_inbox_messages(
 ) -> Result<Vec<CachedMessage>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT m.id, m.account_id, m.folder_id, m.uid, m.subject, m.from_addr, m.date_utc,
+        SELECT m.id, m.account_id, m.folder_id, m.uid, m.thread_id, m.subject, m.from_addr, m.date_utc,
                m.snippet, m.is_read, m.is_flagged, m.has_attachments
         FROM messages m
         JOIN folders f ON f.id = m.folder_id
@@ -580,17 +596,212 @@ pub fn get_unified_inbox_messages(
             account_id: row.get(1)?,
             folder_id: row.get(2)?,
             uid: row.get::<_, i64>(3)? as u32,
-            subject: row.get(4)?,
-            from_addr: row.get(5)?,
-            date_utc: row.get(6)?,
-            snippet: row.get(7)?,
-            is_read: row.get::<_, i64>(8)? != 0,
-            is_flagged: row.get::<_, i64>(9)? != 0,
-            has_attachments: row.get::<_, i64>(10)? != 0,
+            thread_id: row.get(4)?,
+            subject: row.get(5)?,
+            from_addr: row.get(6)?,
+            date_utc: row.get(7)?,
+            snippet: row.get(8)?,
+            is_read: row.get::<_, i64>(9)? != 0,
+            is_flagged: row.get::<_, i64>(10)? != 0,
+            has_attachments: row.get::<_, i64>(11)? != 0,
         })
     })?;
 
     rows.collect()
+}
+
+pub fn get_thread_messages(conn: &Connection, thread_id: &str) -> Result<Vec<CachedMessage>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, account_id, folder_id, uid, thread_id, subject, from_addr, date_utc,
+               snippet, is_read, is_flagged, has_attachments
+        FROM messages
+        WHERE thread_id = ?1
+        ORDER BY date_utc ASC, uid ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![thread_id], |row| {
+        Ok(CachedMessage {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            folder_id: row.get(2)?,
+            uid: row.get::<_, i64>(3)? as u32,
+            thread_id: row.get(4)?,
+            subject: row.get(5)?,
+            from_addr: row.get(6)?,
+            date_utc: row.get(7)?,
+            snippet: row.get(8)?,
+            is_read: row.get::<_, i64>(9)? != 0,
+            is_flagged: row.get::<_, i64>(10)? != 0,
+            has_attachments: row.get::<_, i64>(11)? != 0,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn list_drafts(conn: &Connection, account_id: Option<i64>) -> Result<Vec<DraftRecord>> {
+    if let Some(aid) = account_id {
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, to_addr, cc_addr, bcc_addr, subject, body_text, body_html, updated_at
+             FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![aid], |r| {
+            Ok(DraftRecord {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                to_addr: r.get(2)?,
+                cc_addr: r.get(3)?,
+                bcc_addr: r.get(4)?,
+                subject: r.get(5)?,
+                body_text: r.get(6)?,
+                body_html: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?;
+        rows.collect()
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, to_addr, cc_addr, bcc_addr, subject, body_text, body_html, updated_at
+             FROM drafts ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DraftRecord {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                to_addr: r.get(2)?,
+                cc_addr: r.get(3)?,
+                bcc_addr: r.get(4)?,
+                subject: r.get(5)?,
+                body_text: r.get(6)?,
+                body_html: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+}
+
+pub fn save_draft(
+    conn: &Connection,
+    draft_id: Option<i64>,
+    account_id: i64,
+    to_addr: &str,
+    cc_addr: &str,
+    bcc_addr: &str,
+    subject: &str,
+    body_text: &str,
+    body_html: Option<&str>,
+) -> Result<i64> {
+    if let Some(id) = draft_id {
+        conn.execute(
+            r#"
+            UPDATE drafts
+            SET account_id = ?1, to_addr = ?2, cc_addr = ?3, bcc_addr = ?4,
+                subject = ?5, body_text = ?6, body_html = ?7,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            WHERE id = ?8
+            "#,
+            params![account_id, to_addr, cc_addr, bcc_addr, subject, body_text, body_html, id],
+        )?;
+        Ok(id)
+    } else {
+        conn.execute(
+            r#"
+            INSERT INTO drafts (account_id, to_addr, cc_addr, bcc_addr, subject, body_text, body_html)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![account_id, to_addr, cc_addr, bcc_addr, subject, body_text, body_html],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+}
+
+pub fn delete_draft(conn: &Connection, draft_id: i64) -> Result<usize> {
+    conn.execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])
+}
+
+pub fn get_folder_by_id(conn: &Connection, folder_id: i64) -> Result<Option<FolderRecord>> {
+    conn.query_row(
+        r#"
+        SELECT f.id, f.account_id, a.email, a.provider, f.name, f.role, f.uidvalidity,
+               f.unread_count, f.total_count
+        FROM folders f
+        JOIN accounts a ON a.id = f.account_id
+        WHERE f.id = ?1
+        "#,
+        params![folder_id],
+        |row| {
+            Ok(FolderRecord {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                account_email: row.get(2)?,
+                account_provider: row.get(3)?,
+                name: row.get(4)?,
+                role: row.get(5)?,
+                uidvalidity: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+                unread_count: row.get::<_, i64>(7)? as u32,
+                total_count: row.get::<_, i64>(8)? as u32,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn rename_folder_local(conn: &Connection, folder_id: i64, new_name: &str) -> Result<usize> {
+    conn.execute(
+        "UPDATE folders SET name = ?1 WHERE id = ?2",
+        params![new_name, folder_id],
+    )
+}
+
+pub fn delete_folder_local(conn: &Connection, folder_id: i64) -> Result<usize> {
+    conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
+}
+
+pub fn move_message_to_folder(
+    conn: &Connection,
+    message_id: i64,
+    target_folder_id: i64,
+) -> Result<()> {
+    let (account_id, source_folder_id, uid, source_folder_name, provider): (
+        i64,
+        i64,
+        u32,
+        String,
+        String,
+    ) = conn.query_row(
+        r#"
+        SELECT m.account_id, m.folder_id, m.uid, f.name, a.provider
+        FROM messages m
+        JOIN folders f ON f.id = m.folder_id
+        JOIN accounts a ON a.id = m.account_id
+        WHERE m.id = ?1
+        "#,
+        params![message_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32, r.get(3)?, r.get(4)?)),
+    )?;
+    let target_name: String = conn.query_row(
+        "SELECT name FROM folders WHERE id = ?1",
+        params![target_folder_id],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+        params![target_folder_id, message_id],
+    )?;
+    let payload = serde_json::json!({
+        "uid": uid,
+        "source_folder": source_folder_name,
+        "target_folder": target_name,
+        "provider": provider,
+    });
+    conn.execute(
+        "INSERT INTO sync_queue (account_id, action, payload_json) VALUES (?1, 'move', ?2)",
+        params![account_id, payload.to_string()],
+    )?;
+    let _ = refresh_folder_counts(conn, source_folder_id);
+    let _ = refresh_folder_counts(conn, target_folder_id);
+    Ok(())
 }
 
 pub fn upsert_message(
@@ -641,7 +852,7 @@ pub fn get_cached_messages(
 ) -> Result<Vec<CachedMessage>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT id, account_id, folder_id, uid, subject, from_addr, date_utc,
+        SELECT id, account_id, folder_id, uid, thread_id, subject, from_addr, date_utc,
                snippet, is_read, is_flagged, has_attachments
         FROM messages
         WHERE folder_id = ?1
@@ -658,13 +869,14 @@ pub fn get_cached_messages(
                 account_id: row.get(1)?,
                 folder_id: row.get(2)?,
                 uid: row.get::<_, i64>(3)? as u32,
-                subject: row.get(4)?,
-                from_addr: row.get(5)?,
-                date_utc: row.get(6)?,
-                snippet: row.get(7)?,
-                is_read: row.get::<_, i64>(8)? != 0,
-                is_flagged: row.get::<_, i64>(9)? != 0,
-                has_attachments: row.get::<_, i64>(10)? != 0,
+                thread_id: row.get(4)?,
+                subject: row.get(5)?,
+                from_addr: row.get(6)?,
+                date_utc: row.get(7)?,
+                snippet: row.get(8)?,
+                is_read: row.get::<_, i64>(9)? != 0,
+                is_flagged: row.get::<_, i64>(10)? != 0,
+                has_attachments: row.get::<_, i64>(11)? != 0,
             })
         },
     )?;
@@ -1100,6 +1312,7 @@ mod tests {
         let env = EnvelopeSummary {
             uid: 42,
             message_id: Some("<msg-42@example.com>".to_string()),
+            thread_id: Some("subj:hello".to_string()),
             subject: "Hello".to_string(),
             from_addr: "sender@example.com".to_string(),
             to_addr: "a@example.com".to_string(),

@@ -128,6 +128,14 @@ pub fn run() {
             commands::list_contacts,
             commands::save_contact,
             commands::delete_contact,
+            commands::get_thread_messages,
+            commands::list_drafts,
+            commands::save_draft,
+            commands::delete_draft,
+            commands::move_message_to_folder,
+            commands::create_folder,
+            commands::rename_folder,
+            commands::delete_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GnáMail");
