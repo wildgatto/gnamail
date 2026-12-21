@@ -7,6 +7,8 @@ export interface FolderInfo {
 export interface FolderRecord {
   id: number;
   account_id: number;
+  account_email: string;
+  account_provider: string;
   name: string;
   role: string;
   uidvalidity: number | null;

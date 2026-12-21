@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use async_imap::types::Flag;
+use async_imap::types::{Flag, NameAttribute};
 use futures_util::TryStreamExt;
 use keyring::Entry;
 use mail_parser::{MessageParser, MimeHeaders};
@@ -163,11 +163,11 @@ fn infer_folder_role(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "inbox" => "inbox",
-        "sent" | "sent items" | "sent messages" => "sent",
-        "drafts" => "drafts",
-        "trash" | "deleted" | "deleted items" => "trash",
-        "junk" | "spam" => "spam",
-        "archive" | "all mail" => "archive",
+        "sent" | "sent items" | "sent messages" | "[gmail]/sent mail" => "sent",
+        "drafts" | "[gmail]/drafts" => "drafts",
+        "trash" | "deleted" | "deleted items" | "[gmail]/trash" => "trash",
+        "junk" | "spam" | "[gmail]/spam" => "spam",
+        "archive" | "all mail" | "[gmail]/all mail" => "archive",
         _ => "custom",
     }
     .to_string()
@@ -184,6 +184,7 @@ pub async fn fetch_folders_on_session(session: &mut ImapSession) -> Result<Vec<F
 
     let folders = names
         .into_iter()
+        .filter(|m| !m.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect)))
         .map(|m| {
             let name = m.name().to_string();
             let role = infer_folder_role(&name);
@@ -391,13 +392,11 @@ pub fn parse_rfc5322_body(raw: &[u8]) -> Result<ParsedMessageBody, MailError> {
     })
 }
 
-pub async fn fetch_message_body(
-    creds: &PurelymailCredentials,
+pub async fn fetch_message_body_on_session(
+    session: &mut ImapSession,
     folder: &str,
     uid: u32,
 ) -> Result<ParsedMessageBody, MailError> {
-    let mut session = connect_and_login(creds).await?;
-
     session
         .select(folder)
         .await
@@ -412,14 +411,23 @@ pub async fn fetch_message_body(
         .await
         .map_err(|e| MailError::Imap(format!("IMAP UID FETCH stream failed: {}", e)))?;
 
-    let _ = session.logout().await;
-
     let raw = fetches
         .into_iter()
         .find_map(|f| f.body().map(|b| b.to_vec()))
         .ok_or_else(|| MailError::Imap(format!("Message body not found for UID {}", uid)))?;
 
     parse_rfc5322_body(&raw)
+}
+
+pub async fn fetch_message_body(
+    creds: &PurelymailCredentials,
+    folder: &str,
+    uid: u32,
+) -> Result<ParsedMessageBody, MailError> {
+    let mut session = connect_and_login(creds).await?;
+    let res = fetch_message_body_on_session(&mut session, folder, uid).await;
+    let _ = session.logout().await;
+    res
 }
 
 #[cfg(test)]
@@ -465,5 +473,16 @@ mod tests {
         assert_eq!(parsed.attachments[0].filename, "notes.txt");
         assert_eq!(parsed.attachments[0].mime_type, "text/plain");
         assert!(parsed.attachments[0].size_bytes > 0);
+    }
+
+    #[test]
+    fn infers_gmail_folder_roles() {
+        assert_eq!(infer_folder_role("INBOX"), "inbox");
+        assert_eq!(infer_folder_role("[Gmail]/Sent Mail"), "sent");
+        assert_eq!(infer_folder_role("[Gmail]/Drafts"), "drafts");
+        assert_eq!(infer_folder_role("[Gmail]/Trash"), "trash");
+        assert_eq!(infer_folder_role("[Gmail]/Spam"), "spam");
+        assert_eq!(infer_folder_role("[Gmail]/All Mail"), "archive");
+        assert_eq!(infer_folder_role("Projects"), "custom");
     }
 }

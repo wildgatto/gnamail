@@ -40,9 +40,16 @@
   - `src-tauri/src/mail/pimalaya_client.rs` & `sync_worker.rs`: added `connect_xoauth2` using `async_imap::Authenticator` and wired `sync_gmail_once` to sync Gmail folders/envelopes over a single reused IMAP session.
   - `src-tauri/tauri.conf.json`: replaced `"csp": null` with a restrictive CSP compatible with Vite/Tauri and sandboxed `srcDoc` iframes.
   - `src/components/Sidebar/Sidebar.tsx` & `src/App.tsx`: added Purelymail/Gmail connection status, "Connect Gmail" button, and multi-account folder grouping.
+- Fixed 5 multi-account and UI wiring bugs:
+  - `src-tauri/src/mail/pimalaya_client.rs`: added `fetch_message_body_on_session`, skipped `NameAttribute::NoSelect` mailboxes in `fetch_folders_on_session`, and updated `infer_folder_role` for Gmail folders (`[gmail]/sent mail`, `[gmail]/drafts`, `[gmail]/trash`, `[gmail]/spam`, `[gmail]/all mail`).
+  - `src-tauri/src/commands.rs`: branched `get_message_body` on `account_provider` (`"purelymail"` vs `"gmail"` XOAUTH2) and updated `trigger_sync` to run both `sync_once` and `sync_gmail_once`.
+  - `src-tauri/src/mail/sync_worker.rs`: deduplicated the shared folder-sync loop into `sync_session_folders`.
+  - `src-tauri/src/db/queries.rs` & `src/types/mail.ts`: joined `accounts` in `list_cached_folders` to return `account_email` and `account_provider`.
+  - `src/App.tsx` & `src/components/Sidebar/Sidebar.tsx`: changed `selectedFolder` to `"UNIFIED_INBOX" | number` (SQLite `folder.id`), rendered `account_email` with provider badge instead of `Account #id`, and simplified the `mail:updated` listener to call `loadFolders()` only (avoiding double-fetching).
+  - `src/components/ReadingPane/ReadingPane.tsx`: replaced `allowRemoteImages` state with `allowedForMessageId` derived state to eliminate the 1-render consent race when switching messages.
 - Verified builds & tests:
   - `npm run build` passes (`tsc && vite build`).
-  - `cargo test` in `src-tauri/` passes (12 passed, 0 failed — includes OAuth loopback timeout and optional `client_secret` tests).
+  - `cargo test` in `src-tauri/` passes (13 passed, 0 failed — includes Gmail `infer_folder_role` and `list_cached_folders` account metadata tests).
   - `cargo check` in `src-tauri/` passes (1 deprecation warning for `rustls::crypto::ring::default_provider`).
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 

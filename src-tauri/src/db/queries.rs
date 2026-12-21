@@ -7,6 +7,8 @@ use crate::mail::pimalaya_client::{AttachmentMeta, EnvelopeSummary};
 pub struct FolderRecord {
     pub id: i64,
     pub account_id: i64,
+    pub account_email: String,
+    pub account_provider: String,
     pub name: String,
     pub role: String,
     pub uidvalidity: Option<u32>,
@@ -204,10 +206,13 @@ pub fn refresh_folder_counts(conn: &Connection, folder_id: i64) -> Result<()> {
 pub fn list_cached_folders(conn: &Connection) -> Result<Vec<FolderRecord>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT id, account_id, name, role, uidvalidity, unread_count, total_count
-        FROM folders
+        SELECT f.id, f.account_id, a.email, a.provider, f.name, f.role, f.uidvalidity,
+               f.unread_count, f.total_count
+        FROM folders f
+        JOIN accounts a ON a.id = f.account_id
         ORDER BY
-            CASE role
+            f.account_id ASC,
+            CASE f.role
                 WHEN 'inbox' THEN 0
                 WHEN 'drafts' THEN 1
                 WHEN 'sent' THEN 2
@@ -216,7 +221,7 @@ pub fn list_cached_folders(conn: &Connection) -> Result<Vec<FolderRecord>> {
                 WHEN 'trash' THEN 5
                 ELSE 6
             END,
-            name ASC
+            f.name ASC
         "#,
     )?;
 
@@ -224,11 +229,13 @@ pub fn list_cached_folders(conn: &Connection) -> Result<Vec<FolderRecord>> {
         Ok(FolderRecord {
             id: row.get(0)?,
             account_id: row.get(1)?,
-            name: row.get(2)?,
-            role: row.get(3)?,
-            uidvalidity: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
-            unread_count: row.get::<_, i64>(5)? as u32,
-            total_count: row.get::<_, i64>(6)? as u32,
+            account_email: row.get(2)?,
+            account_provider: row.get(3)?,
+            name: row.get(4)?,
+            role: row.get(5)?,
+            uidvalidity: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+            unread_count: row.get::<_, i64>(7)? as u32,
+            total_count: row.get::<_, i64>(8)? as u32,
         })
     })?;
 
@@ -507,6 +514,8 @@ mod tests {
 
         let folders = list_cached_folders(&conn).unwrap();
         assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].account_email, "a@example.com");
+        assert_eq!(folders[0].account_provider, "purelymail");
         assert_eq!(folders[0].unread_count, 1);
         assert_eq!(folders[0].total_count, 1);
 

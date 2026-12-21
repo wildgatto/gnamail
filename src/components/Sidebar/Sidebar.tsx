@@ -4,8 +4,8 @@ export type AppSection = "mail" | "calendar" | "contacts";
 
 interface SidebarProps {
   folders: FolderRecord[];
-  selectedFolder: string;
-  onSelectFolder: (name: string) => void;
+  selectedFolder: "UNIFIED_INBOX" | number;
+  onSelectFolder: (folder: "UNIFIED_INBOX" | number) => void;
   activeSection: AppSection;
   onSelectSection: (section: AppSection) => void;
   purelymailConnected: boolean | null;
@@ -95,19 +95,25 @@ export function Sidebar({
         {grouped ? (
           accountIds.map((acctId) => {
             const acctFolders = folders.filter((f) => f.account_id === acctId);
+            const first = acctFolders[0];
             return (
               <div key={acctId} className="mb-3">
-                <div className="mb-1 px-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                  Account #{acctId}
+                <div className="mb-1 flex items-center justify-between gap-1 px-2 text-[11px] font-semibold text-slate-400">
+                  <span className="truncate" title={first.account_email}>
+                    {first.account_email}
+                  </span>
+                  <span className="shrink-0 rounded bg-slate-200 px-1 py-0.5 text-[9px] uppercase tracking-wide text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    {first.account_provider}
+                  </span>
                 </div>
                 <ul className="space-y-0.5">
                   {acctFolders.map((folder) => {
-                    const active = selectedFolder === folder.name;
+                    const active = selectedFolder === folder.id;
                     return (
                       <li key={folder.id}>
                         <button
                           type="button"
-                          onClick={() => onSelectFolder(folder.name)}
+                          onClick={() => onSelectFolder(folder.id)}
                           className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left ${
                             active
                               ? "bg-blue-100 font-medium text-blue-900 dark:bg-blue-950 dark:text-blue-200"
@@ -135,12 +141,12 @@ export function Sidebar({
             </div>
             <ul className="space-y-0.5">
               {folders.map((folder) => {
-                const active = selectedFolder === folder.name;
+                const active = selectedFolder === folder.id;
                 return (
                   <li key={folder.id}>
                     <button
                       type="button"
-                      onClick={() => onSelectFolder(folder.name)}
+                      onClick={() => onSelectFolder(folder.id)}
                       className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left ${
                         active
                           ? "bg-blue-100 font-medium text-blue-900 dark:bg-blue-950 dark:text-blue-200"

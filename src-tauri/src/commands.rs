@@ -126,7 +126,8 @@ pub fn get_unified_inbox_messages(
 #[tauri::command]
 pub async fn trigger_sync(app: AppHandle, state: State<'_, DbState>) -> Result<(), String> {
     let db = Arc::clone(&state.0);
-    sync_worker::sync_once(&app, &db).await
+    sync_worker::sync_once(&app, &db).await?;
+    sync_worker::sync_gmail_once(&app, &db).await
 }
 
 #[tauri::command]
@@ -160,10 +161,40 @@ pub async fn get_message_body(
             .unwrap_or(true);
 
     if needs_fetch {
-        let creds = pimalaya_client::load_purelymail_credentials().map_err(|e| e.to_string())?;
-        let parsed = pimalaya_client::fetch_message_body(&creds, &record.folder_name, record.uid)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut session = match record.account_provider.as_str() {
+            "purelymail" => {
+                let creds =
+                    pimalaya_client::load_purelymail_credentials().map_err(|e| e.to_string())?;
+                pimalaya_client::connect_and_login(&creds)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            "gmail" => {
+                let (email, access_token) = auth_oauth::ensure_valid_access_token()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let payload = auth_oauth::build_xoauth2_payload(&email, &access_token);
+                pimalaya_client::connect_xoauth2(
+                    auth_oauth::GMAIL_IMAP_HOST,
+                    auth_oauth::GMAIL_IMAP_PORT,
+                    payload,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            }
+            other => {
+                return Err(format!("Unsupported mail provider: {}", other));
+            }
+        };
+
+        let parsed_res = pimalaya_client::fetch_message_body_on_session(
+            &mut session,
+            &record.folder_name,
+            record.uid,
+        )
+        .await;
+        let _ = session.logout().await;
+        let parsed = parsed_res.map_err(|e| e.to_string())?;
 
         let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
         queries::save_message_body(

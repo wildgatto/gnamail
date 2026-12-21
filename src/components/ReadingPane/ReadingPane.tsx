@@ -24,14 +24,17 @@ function formatBytes(bytes: number): string {
 }
 
 export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
-  const [allowRemoteImages, setAllowRemoteImages] = useState(false);
+  const [allowedForMessageId, setAllowedForMessageId] = useState<number | null>(
+    null
+  );
+  const allowRemoteImages =
+    message !== null && allowedForMessageId === message.id;
   const [body, setBody] = useState<MessageBodyResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Never leak remote-image consent from one message to the next
+  // Clear previous message body when switching messages
   useEffect(() => {
-    setAllowRemoteImages(false);
     setBody(null);
     setError(null);
   }, [message?.id]);
@@ -138,7 +141,7 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
           <span>Remote images are blocked to protect your privacy.</span>
           <button
             type="button"
-            onClick={() => setAllowRemoteImages(true)}
+            onClick={() => setAllowedForMessageId(message.id)}
             className="font-semibold underline hover:no-underline"
           >
             Load remote images

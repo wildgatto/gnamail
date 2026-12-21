@@ -16,7 +16,9 @@ export function App() {
   const [hasGmailCreds, setHasGmailCreds] = useState<boolean | null>(null);
   const [gmailConnecting, setGmailConnecting] = useState<boolean>(false);
   const [folders, setFolders] = useState<FolderRecord[]>([]);
-  const [selectedFolder, setSelectedFolder] = useState<string>("UNIFIED_INBOX");
+  const [selectedFolder, setSelectedFolder] = useState<"UNIFIED_INBOX" | number>(
+    "UNIFIED_INBOX"
+  );
   const [messages, setMessages] = useState<MessageListItem[]>([]);
   const [selectedMessageId, setSelectedMessageId] = useState<number | null>(null);
   const [activeSection, setActiveSection] = useState<AppSection>("mail");
@@ -35,7 +37,11 @@ export function App() {
   }, []);
 
   const loadMessagesForSelection = useCallback(
-    async (folderKey: string, folderList: FolderRecord[], query: string) => {
+    async (
+      folderKey: "UNIFIED_INBOX" | number,
+      folderList: FolderRecord[],
+      query: string
+    ) => {
       const trimmed = query.trim();
       if (trimmed.length > 0) {
         const hits = await invoke<SearchResult[]>("search_messages", {
@@ -61,7 +67,7 @@ export function App() {
         return;
       }
 
-      const match = folderList.find((f) => f.name === folderKey);
+      const match = folderList.find((f) => f.id === folderKey);
       if (!match) {
         setMessages([]);
         setSelectedMessageId(null);
@@ -133,11 +139,7 @@ export function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     listen("mail:updated", () => {
-      loadFolders()
-        .then((latest) =>
-          loadMessagesForSelection(selectedFolder, latest, debouncedQuery)
-        )
-        .catch((err) => setError(String(err)));
+      loadFolders().catch((err) => setError(String(err)));
     })
       .then((fn) => {
         unlisten = fn;
@@ -147,7 +149,7 @@ export function App() {
     return () => {
       unlisten?.();
     };
-  }, [selectedFolder, debouncedQuery, loadFolders, loadMessagesForSelection]);
+  }, [loadFolders]);
 
   const selectedMessage = useMemo(
     () => messages.find((m) => m.id === selectedMessageId) ?? null,

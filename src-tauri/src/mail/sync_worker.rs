@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter};
 use crate::db::queries;
 use crate::mail::auth_oauth::{self, GMAIL_IMAP_HOST, GMAIL_IMAP_PORT};
 use crate::mail::pimalaya_client::{
-    self, PURELYMAIL_IMAP_HOST, PURELYMAIL_IMAP_PORT,
+    self, ImapSession, PURELYMAIL_IMAP_HOST, PURELYMAIL_IMAP_PORT,
 };
 
 pub const SYNC_INTERVAL_SECS: u64 = 60;
@@ -19,6 +19,81 @@ pub struct MailUpdatedPayload {
     pub folder: String,
     pub folder_id: i64,
     pub new_messages: usize,
+}
+
+async fn sync_session_folders(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+    account_id: i64,
+    session: &mut ImapSession,
+) -> Result<(), String> {
+    let folders = pimalaya_client::fetch_folders_on_session(session)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    for folder in folders {
+        let folder_id = {
+            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+            queries::upsert_folder(
+                &conn,
+                account_id,
+                &folder.name,
+                &folder.role,
+                None,
+                folder.unread_count,
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let (remote_uidvalidity, envelopes) = match pimalaya_client::fetch_envelopes_on_session(
+            session,
+            &folder.name,
+            INITIAL_FOLDER_LIMIT,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => continue,
+        };
+
+        let new_count = {
+            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+
+            if let Some(remote_uv) = remote_uidvalidity {
+                let local_uv =
+                    queries::get_folder_uidvalidity(&conn, folder_id).map_err(|e| e.to_string())?;
+                if let Some(prev_uv) = local_uv {
+                    if prev_uv != remote_uv {
+                        let _ = queries::clear_folder_messages(&conn, folder_id);
+                    }
+                }
+                queries::set_folder_uidvalidity(&conn, folder_id, remote_uv)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let mut inserted = 0usize;
+            for env in &envelopes {
+                if let Ok(true) = queries::upsert_envelope(&conn, account_id, folder_id, env) {
+                    inserted += 1;
+                }
+            }
+            let _ = queries::refresh_folder_counts(&conn, folder_id);
+            inserted
+        };
+
+        if new_count > 0 {
+            let _ = app.emit(
+                "mail:updated",
+                MailUpdatedPayload {
+                    folder: folder.name,
+                    folder_id,
+                    new_messages: new_count,
+                },
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Sync Purelymail folders and envelopes into SQLite.
@@ -49,78 +124,9 @@ pub async fn sync_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(
         .await
         .map_err(|e| e.to_string())?;
 
-    let folders = match pimalaya_client::fetch_folders_on_session(&mut session).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = session.logout().await;
-            return Err(e.to_string());
-        }
-    };
-
-    for folder in folders {
-        let folder_id = {
-            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-            queries::upsert_folder(
-                &conn,
-                account_id,
-                &folder.name,
-                &folder.role,
-                None,
-                folder.unread_count,
-            )
-            .map_err(|e| e.to_string())?
-        };
-
-        let (remote_uidvalidity, envelopes) = match pimalaya_client::fetch_envelopes_on_session(
-            &mut session,
-            &folder.name,
-            INITIAL_FOLDER_LIMIT,
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => continue,
-        };
-
-        let new_count = {
-            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-
-            if let Some(remote_uv) = remote_uidvalidity {
-                let local_uv =
-                    queries::get_folder_uidvalidity(&conn, folder_id).map_err(|e| e.to_string())?;
-                if let Some(prev_uv) = local_uv {
-                    if prev_uv != remote_uv {
-                        let _ = queries::clear_folder_messages(&conn, folder_id);
-                    }
-                }
-                queries::set_folder_uidvalidity(&conn, folder_id, remote_uv)
-                    .map_err(|e| e.to_string())?;
-            }
-
-            let mut inserted = 0usize;
-            for env in &envelopes {
-                if let Ok(true) = queries::upsert_envelope(&conn, account_id, folder_id, env) {
-                    inserted += 1;
-                }
-            }
-            let _ = queries::refresh_folder_counts(&conn, folder_id);
-            inserted
-        };
-
-        if new_count > 0 {
-            let _ = app.emit(
-                "mail:updated",
-                MailUpdatedPayload {
-                    folder: folder.name,
-                    folder_id,
-                    new_messages: new_count,
-                },
-            );
-        }
-    }
-
+    let res = sync_session_folders(app, db, account_id, &mut session).await;
     let _ = session.logout().await;
-    Ok(())
+    res
 }
 
 /// Ensure Gmail account is registered, authenticate via XOAUTH2, and sync folders/envelopes.
@@ -147,78 +153,9 @@ pub async fn sync_gmail_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Re
             .await
             .map_err(|e| e.to_string())?;
 
-    let folders = match pimalaya_client::fetch_folders_on_session(&mut session).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = session.logout().await;
-            return Err(e.to_string());
-        }
-    };
-
-    for folder in folders {
-        let folder_id = {
-            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-            queries::upsert_folder(
-                &conn,
-                account_id,
-                &folder.name,
-                &folder.role,
-                None,
-                folder.unread_count,
-            )
-            .map_err(|e| e.to_string())?
-        };
-
-        let (remote_uidvalidity, envelopes) = match pimalaya_client::fetch_envelopes_on_session(
-            &mut session,
-            &folder.name,
-            INITIAL_FOLDER_LIMIT,
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => continue,
-        };
-
-        let new_count = {
-            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-
-            if let Some(remote_uv) = remote_uidvalidity {
-                let local_uv =
-                    queries::get_folder_uidvalidity(&conn, folder_id).map_err(|e| e.to_string())?;
-                if let Some(prev_uv) = local_uv {
-                    if prev_uv != remote_uv {
-                        let _ = queries::clear_folder_messages(&conn, folder_id);
-                    }
-                }
-                queries::set_folder_uidvalidity(&conn, folder_id, remote_uv)
-                    .map_err(|e| e.to_string())?;
-            }
-
-            let mut inserted = 0usize;
-            for env in &envelopes {
-                if let Ok(true) = queries::upsert_envelope(&conn, account_id, folder_id, env) {
-                    inserted += 1;
-                }
-            }
-            let _ = queries::refresh_folder_counts(&conn, folder_id);
-            inserted
-        };
-
-        if new_count > 0 {
-            let _ = app.emit(
-                "mail:updated",
-                MailUpdatedPayload {
-                    folder: folder.name,
-                    folder_id,
-                    new_messages: new_count,
-                },
-            );
-        }
-    }
-
+    let res = sync_session_folders(app, db, account_id, &mut session).await;
     let _ = session.logout().await;
-    Ok(())
+    res
 }
 
 /// Remove the INBOX label locally to archive a Gmail message instead of deleting it.
