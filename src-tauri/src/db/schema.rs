@@ -1,1 +1,154 @@
-// Week 1: SQLite WAL mode schema initialization & migrations.
+use rusqlite::{Connection, Result};
+
+/// Initialize SQLite in WAL mode with foreign keys enabled and create all GnáMail tables
+/// plus FTS5 virtual table and sync triggers.
+pub fn init_db(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA synchronous = NORMAL;
+
+        CREATE TABLE IF NOT EXISTS accounts (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            email         TEXT NOT NULL UNIQUE,
+            provider      TEXT NOT NULL DEFAULT 'purelymail',
+            display_name  TEXT NOT NULL DEFAULT '',
+            imap_host     TEXT NOT NULL,
+            imap_port     INTEGER NOT NULL DEFAULT 993,
+            created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS folders (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id    INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            name          TEXT NOT NULL,
+            role          TEXT NOT NULL DEFAULT 'custom',
+            uidvalidity   INTEGER,
+            unread_count  INTEGER NOT NULL DEFAULT 0,
+            total_count   INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(account_id, name)
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id      INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            folder_id       INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+            uid             INTEGER NOT NULL,
+            message_id      TEXT,
+            thread_id       TEXT,
+            subject         TEXT NOT NULL DEFAULT '',
+            from_addr       TEXT NOT NULL DEFAULT '',
+            to_addr         TEXT NOT NULL DEFAULT '',
+            date_utc        TEXT NOT NULL DEFAULT '',
+            snippet         TEXT NOT NULL DEFAULT '',
+            body_text       TEXT NOT NULL DEFAULT '',
+            body_html       TEXT,
+            is_read         INTEGER NOT NULL DEFAULT 0,
+            is_flagged      INTEGER NOT NULL DEFAULT 0,
+            has_attachments INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(account_id, folder_id, uid)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_folder_date
+            ON messages(folder_id, date_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS attachments (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            filename     TEXT NOT NULL,
+            mime_type    TEXT NOT NULL DEFAULT 'application/octet-stream',
+            size_bytes   INTEGER NOT NULL DEFAULT 0,
+            content_id   TEXT,
+            local_path   TEXT
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            subject,
+            from_addr,
+            body_text,
+            content='messages',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, subject, from_addr, body_text)
+            VALUES (new.id, new.subject, new.from_addr, new.body_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, body_text)
+            VALUES ('delete', old.id, old.subject, old.from_addr, old.body_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, body_text)
+            VALUES ('delete', old.id, old.subject, old.from_addr, old.body_text);
+            INSERT INTO messages_fts(rowid, subject, from_addr, body_text)
+            VALUES (new.id, new.subject, new.from_addr, new.body_text);
+        END;
+
+        CREATE TABLE IF NOT EXISTS sync_queue (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id    INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            action        TEXT NOT NULL,
+            payload_json  TEXT NOT NULL,
+            status        TEXT NOT NULL DEFAULT 'pending',
+            retry_count   INTEGER NOT NULL DEFAULT 0,
+            created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS calendar_events (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            uid          TEXT NOT NULL,
+            summary      TEXT NOT NULL DEFAULT '',
+            description  TEXT NOT NULL DEFAULT '',
+            location     TEXT NOT NULL DEFAULT '',
+            start_utc    TEXT NOT NULL,
+            end_utc      TEXT NOT NULL,
+            all_day      INTEGER NOT NULL DEFAULT 0,
+            etag         TEXT,
+            UNIQUE(account_id, uid)
+        );
+        "#,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_initializes_with_fk_and_tables() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        init_db(&conn).expect("init schema");
+
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .expect("query foreign_keys");
+        assert_eq!(fk, 1);
+
+        let expected = [
+            "accounts",
+            "folders",
+            "messages",
+            "attachments",
+            "messages_fts",
+            "sync_queue",
+            "calendar_events",
+        ];
+        for table in expected {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .expect("check table");
+            assert_eq!(exists, 1, "expected table {} to exist", table);
+        }
+    }
+}
