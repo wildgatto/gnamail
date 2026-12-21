@@ -9,11 +9,14 @@ export type MessageListItem = Pick<
   is_flagged?: boolean;
 };
 
+export type BulkAction = "mark_read" | "mark_unread" | "flag" | "archive" | "delete";
+
 interface MessageListProps {
   messages: MessageListItem[];
   selectedMessageId: number | null;
   onSelect: (id: number) => void;
   onToggleFlag?: (id: number, nextFlagged: boolean) => void;
+  onBulkAction?: (ids: number[], action: BulkAction) => Promise<void> | void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
@@ -47,6 +50,7 @@ export function MessageList({
   selectedMessageId,
   onSelect,
   onToggleFlag,
+  onBulkAction,
   searchQuery,
   onSearchChange,
   searchInputRef,
@@ -63,6 +67,8 @@ export function MessageList({
   );
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
   const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const lastClickedIdxRef = useRef<number | null>(null);
 
   const filteredMessages = messages.filter((m) => {
     if (filterMode === "unread") return !m.is_read;
@@ -78,6 +84,25 @@ export function MessageList({
   );
   const visible = filteredMessages.slice(startIndex, endIndex);
   const totalHeight = filteredMessages.length * ROW_HEIGHT;
+
+  const toggleSelectRow = (id: number, idx: number, shiftKey: boolean) => {
+    setSelectedIds((prev) => {
+      if (shiftKey && lastClickedIdxRef.current !== null) {
+        const start = Math.min(lastClickedIdxRef.current, idx);
+        const end = Math.max(lastClickedIdxRef.current, idx);
+        const rangeIds = filteredMessages.slice(start, end + 1).map((m) => m.id);
+        return Array.from(new Set([...prev, ...rangeIds]));
+      }
+      lastClickedIdxRef.current = idx;
+      return prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+    });
+  };
+
+  const runBulkAction = async (action: BulkAction) => {
+    if (!onBulkAction || selectedIds.length === 0) return;
+    await onBulkAction(selectedIds, action);
+    setSelectedIds([]);
+  };
 
   return (
     <section className="flex h-full min-w-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950">
@@ -150,6 +175,55 @@ export function MessageList({
             )
           )}
         </div>
+        {selectedIds.length > 0 && onBulkAction && (
+          <div className="flex flex-wrap items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1.5 text-[11px] dark:border-blue-900 dark:bg-blue-950/60">
+            <span className="mr-1 font-semibold text-blue-900 dark:text-blue-200">
+              {selectedIds.length} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => void runBulkAction("mark_read")}
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              Mark Read
+            </button>
+            <button
+              type="button"
+              onClick={() => void runBulkAction("mark_unread")}
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              Unread
+            </button>
+            <button
+              type="button"
+              onClick={() => void runBulkAction("flag")}
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              Flag
+            </button>
+            <button
+              type="button"
+              onClick={() => void runBulkAction("archive")}
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              Archive
+            </button>
+            <button
+              type="button"
+              onClick={() => void runBulkAction("delete")}
+              className="rounded border border-red-200 bg-white px-1.5 py-0.5 font-medium text-red-700 hover:bg-red-50 dark:border-red-900 dark:bg-slate-900 dark:text-red-400"
+            >
+              Delete
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="ml-auto rounded px-1.5 py-0.5 text-slate-600 hover:bg-blue-100 dark:text-slate-300 dark:hover:bg-blue-900/60"
+            >
+              Clear
+            </button>
+          </div>
+        )}
       </div>
 
       <div
@@ -193,6 +267,17 @@ export function MessageList({
                       : "hover:bg-slate-50 dark:hover:bg-slate-900"
                   }`}
                 >
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.includes(env.id)}
+                    aria-label={`Select message ${env.subject}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleSelectRow(env.id, absoluteIndex, e.shiftKey);
+                    }}
+                    onChange={() => {}}
+                    className="mt-2 h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
                   <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-200 text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                     {getInitials(env.from_addr)}
                   </div>

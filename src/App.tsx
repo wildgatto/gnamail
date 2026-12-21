@@ -753,6 +753,22 @@ export function App() {
               selectedMessageId={selectedMessageId}
               onSelect={setSelectedMessageId}
               onToggleFlag={handleToggleFlag}
+              onBulkAction={async (ids, action) => {
+                for (const id of ids) {
+                  if (action === "mark_read") {
+                    await handleMarkRead(id, true, "");
+                  } else if (action === "mark_unread") {
+                    await handleMarkRead(id, false, "");
+                  } else if (action === "flag") {
+                    await handleToggleFlag(id, true);
+                  } else if (action === "archive") {
+                    await handleArchiveMessage(id);
+                  } else if (action === "delete") {
+                    await handleDeleteMessage(id);
+                  }
+                }
+                showToast(`Applied ${action.replace("_", " ")} to ${ids.length} message(s)`);
+              }}
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
               searchInputRef={searchInputRef}
@@ -827,6 +843,7 @@ export function App() {
           <CalendarView accounts={accounts} onToast={showToast} />
         ) : (
           <ContactsView
+            accounts={accounts}
             onToast={showToast}
             onSendEmail={(email) => {
               if (accounts.length === 0) {

@@ -174,3 +174,21 @@
 - `cargo tauri`: `tauri-cli 2.13.0`
 - `webkit2gtk-4.1`: `2.52.6`
 - `libsecret-1`: `0.21.7`
+
+## v0.2.0 UI Polish Pass (2026-12-21)
+- **ReadingPane (`src/components/ReadingPane/ReadingPane.tsx`):**
+  - Moved the email subject (`<h2>`) to its own full-width line above a `flex-wrap` action button row so Delete / Delete Forever never clips off-screen.
+  - Defaulted iframe dark reading mode to match `document.documentElement.classList.contains("dark")` while keeping the per-message Light / Dark toggle.
+- **SettingsModal (`src/components/Settings/SettingsModal.tsx`):**
+  - Added **AI Assist (Ollama / OpenAI-Compatible)** section (`gnamail.aiEnabled`, `gnamail.aiBaseUrl`, `gnamail.aiModel`, keyring-backed `save_ai_api_key`, `test_ai_connection`).
+  - Added **Mail Rules** manager (`list_mail_rules`, `save_mail_rule`, `delete_mail_rule`).
+  - Added **CardDAV URL** field in each Account card (`get_account_carddav_url`, `set_account_carddav_url`).
+- **MessageList & ContactsView (`src/components/MessageList/MessageList.tsx`, `src/components/ContactsView/ContactsView.tsx`, `src/App.tsx`):**
+  - Added row checkboxes, `Shift+Click` range select, and bulk action bar (**Mark Read**, **Unread**, **Flag**, **Archive**, **Delete**, **Clear**).
+  - Added **Sync Contacts** button in `ContactsView` calling `sync_contacts`.
+- **Composer (`src/components/Composer/Composer.tsx`):**
+  - Added **AI Draft** toolbar button (`ai_draft_reply`) when `gnamail.aiEnabled === "true"`.
+  - Added **Schedule ▾** popover next to **Send** (`Tomorrow 9:00 AM` or custom date/time via `schedule_send`).
+- **Verification:** `npm ci && npm run build` passed, `cargo check` passed (1 pre-existing deprecation warning), and `NO_STRIP=true cargo tauri build --bundles rpm,appimage` built:
+  - `src-tauri/target/release/bundle/rpm/GnaMail-0.2.0-1.x86_64.rpm` (9.52 MiB)
+  - `src-tauri/target/release/bundle/appimage/GnaMail_0.2.0_amd64.AppImage` (88.49 MiB)

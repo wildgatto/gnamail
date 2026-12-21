@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { ContactRecord } from "../../types/mail";
+import type { AccountRecord, ContactRecord } from "../../types/mail";
 
 interface ContactsViewProps {
+  accounts?: AccountRecord[];
   onSendEmail: (email: string, displayName: string) => void;
   onToast: (msg: string) => void;
 }
@@ -15,10 +16,11 @@ function getInitials(name: string, email: string): string {
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
-export function ContactsView({ onSendEmail, onToast }: ContactsViewProps) {
+export function ContactsView({ accounts = [], onSendEmail, onToast }: ContactsViewProps) {
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [syncingContacts, setSyncingContacts] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -104,6 +106,25 @@ export function ContactsView({ onSendEmail, onToast }: ContactsViewProps) {
     }
   };
 
+  const handleSyncContacts = async () => {
+    const acct = accounts[0];
+    if (!acct) {
+      onToast("Add an account first to sync contacts.");
+      return;
+    }
+    setSyncingContacts(true);
+    setError(null);
+    try {
+      const count = await invoke<number>("sync_contacts", { accountId: acct.id });
+      onToast(`Synced ${count} contacts from CardDAV`);
+      await loadContacts(query);
+    } catch (err) {
+      setError(`CardDAV sync failed: ${String(err)}`);
+    } finally {
+      setSyncingContacts(false);
+    }
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-white dark:bg-slate-950">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
@@ -124,6 +145,14 @@ export function ContactsView({ onSendEmail, onToast }: ContactsViewProps) {
             placeholder="Search name, email, or org..."
             className="w-56 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           />
+          <button
+            type="button"
+            disabled={syncingContacts}
+            onClick={() => void handleSyncContacts()}
+            className="rounded border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            {syncingContacts ? "Syncing…" : "Sync Contacts"}
+          </button>
           <button
             type="button"
             onClick={openAddModal}

@@ -57,9 +57,10 @@ export function ReadingPane({
   const [darkView, setDarkView] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("gnamail.darkMessageMode");
-      return saved === null ? true : saved === "true";
+      if (saved === "true" || saved === "false") return saved === "true";
+      return document.documentElement.classList.contains("dark");
     } catch {
-      return true;
+      return document.documentElement.classList.contains("dark");
     }
   });
   const [aiSummary, setAiSummary] = useState<string | null>(null);
@@ -210,11 +211,11 @@ export function ReadingPane({
   return (
     <main className="flex h-full flex-col bg-white dark:bg-slate-950">
       <header className="border-b border-slate-200 px-6 py-4 dark:border-slate-800">
-        <div className="flex items-start justify-between gap-4">
-          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+        <div className="flex flex-col gap-2">
+          <h2 className="w-full break-words text-lg font-semibold text-slate-900 dark:text-slate-100">
             {message.subject}
           </h2>
-          <div className="flex shrink-0 flex-wrap gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={onReply}

@@ -147,7 +147,98 @@ export function Composer({
     }
   };
   const [sending, setSending] = useState(false);
+  const [aiDrafting, setAiDrafting] = useState(false);
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduleAt, setScheduleAt] = useState(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    d.setHours(9, 0, 0, 0);
+    return d.toISOString().slice(0, 16);
+  });
   const [error, setError] = useState<string | null>(null);
+  const aiEnabled = (() => {
+    try {
+      return localStorage.getItem("gnamail.aiEnabled") === "true";
+    } catch {
+      return false;
+    }
+  })();
+
+  const handleAiDraft = async () => {
+    const instruction = window.prompt(
+      "What should the AI write?",
+      "Write a concise, polite reply."
+    );
+    if (!instruction || !instruction.trim()) return;
+    setAiDrafting(true);
+    setError(null);
+    try {
+      const baseUrl =
+        localStorage.getItem("gnamail.aiBaseUrl") || "http://localhost:11434";
+      const model = localStorage.getItem("gnamail.aiModel") || "llama3.2";
+      const currentText =
+        editorMode === "rich" && editorRef.current
+          ? editorRef.current.innerText
+          : bodyText;
+      const draft = await invoke<string>("ai_draft_reply", {
+        baseUrl,
+        model,
+        contextText: currentText || `Subject: ${subject}`,
+        instruction: instruction.trim(),
+      });
+      setBodyText(draft);
+      if (editorMode === "rich" && editorRef.current) {
+        editorRef.current.innerHTML = plainTextToHtml(draft);
+      }
+    } catch (err) {
+      setError(`AI draft failed: ${String(err)}`);
+    } finally {
+      setAiDrafting(false);
+    }
+  };
+
+  const handleScheduleSend = async (isoUtc: string) => {
+    setError(null);
+    const toList = splitAddresses(to);
+    const ccList = splitAddresses(cc);
+    const bccList = splitAddresses(bcc);
+    if (toList.length === 0 && ccList.length === 0 && bccList.length === 0) {
+      setError("Please add at least one recipient.");
+      return;
+    }
+    const finalPlainText =
+      editorMode === "rich" && editorRef.current
+        ? editorRef.current.innerText
+        : bodyText;
+    const finalHtml =
+      editorMode === "rich" && editorRef.current
+        ? editorRef.current.innerHTML
+        : null;
+    setSending(true);
+    try {
+      const payloadJson = JSON.stringify({
+        to: toList,
+        cc: ccList,
+        bcc: bccList,
+        subject,
+        body_text: finalPlainText,
+        body_html: finalHtml,
+        in_reply_to: initialDraft.inReplyTo ?? null,
+        references: initialDraft.references ?? null,
+      });
+      await invoke("schedule_send", {
+        accountId,
+        payloadJson,
+        sendAtUtc: isoUtc,
+      });
+      setShowSchedule(false);
+      onSent();
+    } catch (err) {
+      setError(`Schedule send failed: ${String(err)}`);
+    } finally {
+      setSending(false);
+    }
+  };
   const [activeField, setActiveField] = useState<RecipientField | null>(null);
   const [suggestions, setSuggestions] = useState<ContactRecord[]>([]);
   const [highlightIdx, setHighlightIdx] = useState(0);
@@ -549,7 +640,18 @@ export function Composer({
                 </>
               )}
             </div>
-            <div className="flex rounded border border-slate-300 p-0.5 text-[11px] dark:border-slate-700">
+            <div className="flex items-center gap-1.5">
+              {aiEnabled && (
+                <button
+                  type="button"
+                  disabled={aiDrafting}
+                  onClick={() => void handleAiDraft()}
+                  className="rounded border border-indigo-300 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-700 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
+                >
+                  {aiDrafting ? "Drafting…" : "AI Draft"}
+                </button>
+              )}
+              <div className="flex rounded border border-slate-300 p-0.5 text-[11px] dark:border-slate-700">
               <button
                 type="button"
                 onClick={() => handleToggleMode("rich")}
@@ -572,6 +674,7 @@ export function Composer({
               >
                 Plain Text
               </button>
+            </div>
             </div>
           </div>
 
@@ -655,7 +758,7 @@ export function Composer({
               />
             </label>
 
-            <div className="flex items-center gap-2">
+            <div className="relative flex items-center gap-2">
               <button
                 type="button"
                 onClick={onClose}
@@ -664,6 +767,51 @@ export function Composer({
               >
                 Cancel
               </button>
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => setShowSchedule((v) => !v)}
+                className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Schedule ▾
+              </button>
+              {showSchedule && (
+                <div className="absolute bottom-full right-0 z-30 mb-2 w-60 rounded-lg border border-slate-200 bg-white p-3 text-xs shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const d = new Date();
+                      d.setDate(d.getDate() + 1);
+                      d.setHours(9, 0, 0, 0);
+                      void handleScheduleSend(d.toISOString());
+                    }}
+                    className="mb-2 w-full rounded border border-slate-200 px-2.5 py-1.5 text-left font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Tomorrow 9:00 AM
+                  </button>
+                  <label className="mb-1 block text-[11px] text-slate-500 dark:text-slate-400">
+                    Custom date &amp; time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={scheduleAt}
+                    onChange={(e) => setScheduleAt(e.target.value)}
+                    className="mb-2 w-full rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const parsed = new Date(scheduleAt);
+                      if (!Number.isNaN(parsed.getTime())) {
+                        void handleScheduleSend(parsed.toISOString());
+                      }
+                    }}
+                    className="w-full rounded bg-blue-600 px-2.5 py-1 font-medium text-white hover:bg-blue-700"
+                  >
+                    Confirm Schedule
+                  </button>
+                </div>
+              )}
               <button
                 type="submit"
                 disabled={sending}
