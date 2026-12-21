@@ -23,10 +23,27 @@
   - `src/components/MessageList/MessageList.tsx` (virtualized high-density cards with initials avatar, sender, date, subject, unread dot, search bar).
   - `src/components/ReadingPane/ReadingPane.tsx` (header, Reply/Delete buttons, "Load remote images" banner, sandboxed `<iframe>` matching light/dark mode).
   - `src/App.tsx` wired with global keyboard shortcuts (`j`/`k`, `r`, `Delete`, `/`).
+- Wired SQLite + FTS5 cache and background sync worker directly into the 3-pane UI:
+  - `src-tauri/src/mail/pimalaya_client.rs`: extended `EnvelopeSummary` with `message_id` and `to_addr`; added `connect_and_login`, `fetch_folders_on_session`, and `fetch_envelopes_on_session` to reuse a single IMAP session per sync pass.
+  - `src-tauri/src/db/queries.rs`: persisted `message_id`/`to_addr`, added `refresh_folder_counts`, `list_cached_folders`, and `get_unified_inbox_messages`.
+  - `src-tauri/src/db/fts.rs`: added `sanitize_fts_query` to quote user terms and prevent FTS5 syntax errors on special characters.
+  - `src-tauri/src/commands.rs` / `lib.rs`: exposed `list_cached_folders`, `get_unified_inbox_messages`, and `trigger_sync`.
+  - `src/App.tsx` & `src/components/MessageList/MessageList.tsx`: reads strictly from SQLite cache, reloads on folder change and `mail:updated` event, debounces FTS5 search (200ms), keys rows by SQLite `id`, and renders `snippet`.
+- Implemented on-demand MIME body fetching, SQLite body caching, and `ammonia` sanitization in `ReadingPane`:
+  - `src-tauri/src/mail/pimalaya_client.rs`: added `fetch_message_body` (`UID FETCH <uid> (BODY.PEEK[])`) and `parse_rfc5322_body` extracting `body_text`, `body_html`, 160-char normalized `snippet`, `message_id`, `to_addr`, and `AttachmentMeta`.
+  - `src-tauri/src/db/queries.rs`: added `get_message_by_id`, `save_message_body` (updates `messages` triggering `messages_au` FTS5 indexing + replaces `attachments`), and `list_message_attachments`.
+  - `src-tauri/src/commands.rs` / `lib.rs`: exposed `get_message_body(message_id, allow_remote_images)` returning `MessageBodyResponse` with `ammonia`-sanitized HTML.
+  - `src/components/ReadingPane/ReadingPane.tsx`: resets `allowRemoteImages` per message, handles loading/error/stale cancellation, renders sanitized HTML in a sandboxed iframe (with escaped `<pre>` plain-text fallback), shows remote-image banner only when blocked, and renders attachment chips.
+- Wired Gmail OAuth2 + PKCE into Tauri IPC, hardened loopback listener, and tightened CSP:
+  - `src-tauri/src/mail/auth_oauth.rs`: added 180s `tokio::time::timeout` in `listen_for_auth_code`, optional `GNAMAIL_GOOGLE_CLIENT_SECRET` support in token exchange/refresh, `fetch_google_email` via OpenID Connect userinfo, and `has_gmail_credentials`.
+  - `src-tauri/src/commands.rs` / `lib.rs`: exposed `check_gmail_credentials` and `start_gmail_oauth` (opens default browser via `xdg-open`).
+  - `src-tauri/src/mail/pimalaya_client.rs` & `sync_worker.rs`: added `connect_xoauth2` using `async_imap::Authenticator` and wired `sync_gmail_once` to sync Gmail folders/envelopes over a single reused IMAP session.
+  - `src-tauri/tauri.conf.json`: replaced `"csp": null` with a restrictive CSP compatible with Vite/Tauri and sandboxed `srcDoc` iframes.
+  - `src/components/Sidebar/Sidebar.tsx` & `src/App.tsx`: added Purelymail/Gmail connection status, "Connect Gmail" button, and multi-account folder grouping.
 - Verified builds & tests:
   - `npm run build` passes (`tsc && vite build`).
-  - `cargo test` in `src-tauri/` passes (7 passed: schema, FTS5, PKCE, token expiry, XOAUTH2, sanitizer dangerous tags, sanitizer remote images).
-  - `cargo check` in `src-tauri/` passes (1 deprecation warning for `rustls::ClientConfig::builder`).
+  - `cargo test` in `src-tauri/` passes (12 passed, 0 failed — includes OAuth loopback timeout and optional `client_secret` tests).
+  - `cargo check` in `src-tauri/` passes (1 deprecation warning for `rustls::crypto::ring::default_provider`).
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 
 ## Google Cloud Console Setup (Gmail OAuth2 Local Testing)

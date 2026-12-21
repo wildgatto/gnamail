@@ -1,14 +1,65 @@
-import { useState } from "react";
-import type { EnvelopeSummary } from "../../types/mail";
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type { MessageBodyResponse } from "../../types/mail";
+import type { MessageListItem } from "../MessageList/MessageList";
 
 interface ReadingPaneProps {
-  message: EnvelopeSummary | null;
+  message: MessageListItem | null;
   onReply: () => void;
   onDelete: () => void;
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
   const [allowRemoteImages, setAllowRemoteImages] = useState(false);
+  const [body, setBody] = useState<MessageBodyResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Never leak remote-image consent from one message to the next
+  useEffect(() => {
+    setAllowRemoteImages(false);
+    setBody(null);
+    setError(null);
+  }, [message?.id]);
+
+  useEffect(() => {
+    if (!message) return;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+
+    invoke<MessageBodyResponse>("get_message_body", {
+      messageId: message.id,
+      allowRemoteImages,
+    })
+      .then((res) => {
+        if (!cancelled) setBody(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [message?.id, allowRemoteImages]);
 
   if (!message) {
     return (
@@ -18,7 +69,13 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
     );
   }
 
-  const sanitizedSrcDoc = `<!doctype html>
+  const innerHtml =
+    body?.sanitized_html ??
+    `<pre style="white-space:pre-wrap;font-family:inherit;margin:0;">${escapeHtml(
+      body?.body_text ?? ""
+    )}</pre>`;
+
+  const srcDoc = `<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
@@ -30,18 +87,17 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
         margin: 16px;
         color: #1e293b;
         background: #ffffff;
+        word-break: break-word;
       }
+      img { max-width: 100%; height: auto; }
+      a { color: #2563eb; }
       @media (prefers-color-scheme: dark) {
         body { color: #e2e8f0; background: #0f172a; }
+        a { color: #60a5fa; }
       }
     </style>
   </head>
-  <body>
-    <p>Message preview loaded from IMAP/SQLite cache (UID #${message.uid}).</p>
-    <p style="color:#64748b;font-size:12px;">
-      Remote images: ${allowRemoteImages ? "allowed for this message" : "blocked by default"}.
-    </p>
-  </body>
+  <body>${innerHtml}</body>
 </html>`;
 
   return (
@@ -70,13 +126,14 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
         </div>
         <div className="mt-2 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
           <span className="font-medium text-slate-700 dark:text-slate-300">
-            {message.from_addr}
+            {body?.from_addr || message.from_addr}
+            {body?.to_addr ? ` → ${body.to_addr}` : ""}
           </span>
           <span>{message.date_utc}</span>
         </div>
       </header>
 
-      {!allowRemoteImages && (
+      {body?.blocked_remote_images && !allowRemoteImages && (
         <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-6 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
           <span>Remote images are blocked to protect your privacy.</span>
           <button
@@ -89,12 +146,34 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
         </div>
       )}
 
-      <iframe
-        title={message.subject}
-        sandbox=""
-        srcDoc={sanitizedSrcDoc}
-        className="w-full flex-1 border-0 bg-white dark:bg-slate-900"
-      />
+      {body && body.attachments.length > 0 && (
+        <div className="flex flex-wrap gap-2 border-b border-slate-200 bg-slate-50 px-6 py-2 dark:border-slate-800 dark:bg-slate-900/60">
+          {body.attachments.map((att) => (
+            <span
+              key={att.id}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <span className="font-medium">{att.filename}</span>
+              <span className="text-slate-400">({formatBytes(att.size_bytes)})</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {loading && !body ? (
+        <div className="flex flex-1 items-center justify-center text-sm text-slate-400">
+          Loading message body...
+        </div>
+      ) : error ? (
+        <div className="p-6 text-sm text-red-700 dark:text-red-400">{error}</div>
+      ) : (
+        <iframe
+          title={message.subject}
+          sandbox=""
+          srcDoc={srcDoc}
+          className="w-full flex-1 border-0 bg-white dark:bg-slate-900"
+        />
+      )}
     </main>
   );
 }

@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::mail::pimalaya_client::EnvelopeSummary;
+use crate::mail::pimalaya_client::{AttachmentMeta, EnvelopeSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderRecord {
@@ -27,6 +27,36 @@ pub struct CachedMessage {
     pub is_read: bool,
     pub is_flagged: bool,
     pub has_attachments: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullMessageRecord {
+    pub id: i64,
+    pub account_id: i64,
+    pub account_email: String,
+    pub account_provider: String,
+    pub folder_id: i64,
+    pub folder_name: String,
+    pub uid: u32,
+    pub subject: String,
+    pub from_addr: String,
+    pub to_addr: String,
+    pub date_utc: String,
+    pub snippet: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub is_read: bool,
+    pub has_attachments: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentRecord {
+    pub id: i64,
+    pub message_id: i64,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub content_id: Option<String>,
 }
 
 pub fn upsert_account(
@@ -132,11 +162,13 @@ pub fn upsert_envelope(
 
     conn.execute(
         r#"
-        INSERT INTO messages (account_id, folder_id, uid, subject, from_addr, date_utc, is_read)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        INSERT INTO messages (account_id, folder_id, uid, message_id, subject, from_addr, to_addr, date_utc, is_read)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ON CONFLICT(account_id, folder_id, uid) DO UPDATE SET
+            message_id = COALESCE(excluded.message_id, messages.message_id),
             subject = excluded.subject,
             from_addr = excluded.from_addr,
+            to_addr = excluded.to_addr,
             date_utc = excluded.date_utc,
             is_read = excluded.is_read
         "#,
@@ -144,14 +176,99 @@ pub fn upsert_envelope(
             account_id,
             folder_id,
             env.uid as i64,
+            env.message_id,
             env.subject,
             env.from_addr,
+            env.to_addr,
             env.date_utc,
             if env.is_read { 1 } else { 0 }
         ],
     )?;
 
     Ok(existing.is_none())
+}
+
+pub fn refresh_folder_counts(conn: &Connection, folder_id: i64) -> Result<()> {
+    conn.execute(
+        r#"
+        UPDATE folders
+        SET total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1),
+            unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND is_read = 0)
+        WHERE id = ?1
+        "#,
+        params![folder_id],
+    )?;
+    Ok(())
+}
+
+pub fn list_cached_folders(conn: &Connection) -> Result<Vec<FolderRecord>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, account_id, name, role, uidvalidity, unread_count, total_count
+        FROM folders
+        ORDER BY
+            CASE role
+                WHEN 'inbox' THEN 0
+                WHEN 'drafts' THEN 1
+                WHEN 'sent' THEN 2
+                WHEN 'archive' THEN 3
+                WHEN 'spam' THEN 4
+                WHEN 'trash' THEN 5
+                ELSE 6
+            END,
+            name ASC
+        "#,
+    )?;
+
+    let rows = stmt.query_map([], |row| {
+        Ok(FolderRecord {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            name: row.get(2)?,
+            role: row.get(3)?,
+            uidvalidity: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+            unread_count: row.get::<_, i64>(5)? as u32,
+            total_count: row.get::<_, i64>(6)? as u32,
+        })
+    })?;
+
+    rows.collect()
+}
+
+pub fn get_unified_inbox_messages(
+    conn: &Connection,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<CachedMessage>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT m.id, m.account_id, m.folder_id, m.uid, m.subject, m.from_addr, m.date_utc,
+               m.snippet, m.is_read, m.is_flagged, m.has_attachments
+        FROM messages m
+        JOIN folders f ON f.id = m.folder_id
+        WHERE f.role = 'inbox'
+        ORDER BY m.date_utc DESC, m.uid DESC
+        LIMIT ?1 OFFSET ?2
+        "#,
+    )?;
+
+    let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
+        Ok(CachedMessage {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            folder_id: row.get(2)?,
+            uid: row.get::<_, i64>(3)? as u32,
+            subject: row.get(4)?,
+            from_addr: row.get(5)?,
+            date_utc: row.get(6)?,
+            snippet: row.get(7)?,
+            is_read: row.get::<_, i64>(8)? != 0,
+            is_flagged: row.get::<_, i64>(9)? != 0,
+            has_attachments: row.get::<_, i64>(10)? != 0,
+        })
+    })?;
+
+    rows.collect()
 }
 
 pub fn upsert_message(
@@ -231,4 +348,199 @@ pub fn get_cached_messages(
     )?;
 
     rows.collect()
+}
+
+pub fn get_message_by_id(conn: &Connection, message_id: i64) -> Result<Option<FullMessageRecord>> {
+    conn.query_row(
+        r#"
+        SELECT m.id, m.account_id, a.email, a.provider, m.folder_id, f.name,
+               m.uid, m.subject, m.from_addr, m.to_addr, m.date_utc,
+               m.snippet, m.body_text, m.body_html, m.is_read, m.has_attachments
+        FROM messages m
+        JOIN folders f ON f.id = m.folder_id
+        JOIN accounts a ON a.id = m.account_id
+        WHERE m.id = ?1
+        "#,
+        params![message_id],
+        |row| {
+            Ok(FullMessageRecord {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                account_email: row.get(2)?,
+                account_provider: row.get(3)?,
+                folder_id: row.get(4)?,
+                folder_name: row.get(5)?,
+                uid: row.get::<_, i64>(6)? as u32,
+                subject: row.get(7)?,
+                from_addr: row.get(8)?,
+                to_addr: row.get(9)?,
+                date_utc: row.get(10)?,
+                snippet: row.get(11)?,
+                body_text: row.get(12)?,
+                body_html: row.get(13)?,
+                is_read: row.get::<_, i64>(14)? != 0,
+                has_attachments: row.get::<_, i64>(15)? != 0,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn save_message_body(
+    conn: &Connection,
+    message_id: i64,
+    body_text: &str,
+    body_html: Option<&str>,
+    snippet: &str,
+    message_id_hdr: Option<&str>,
+    to_addr: &str,
+    attachments: &[AttachmentMeta],
+) -> Result<()> {
+    let has_attachments = if attachments.is_empty() { 0 } else { 1 };
+    conn.execute(
+        r#"
+        UPDATE messages
+        SET body_text = ?1,
+            body_html = ?2,
+            snippet = ?3,
+            message_id = COALESCE(?4, message_id),
+            to_addr = CASE WHEN ?5 <> '' THEN ?5 ELSE to_addr END,
+            has_attachments = ?6
+        WHERE id = ?7
+        "#,
+        params![
+            body_text,
+            body_html,
+            snippet,
+            message_id_hdr,
+            to_addr,
+            has_attachments,
+            message_id
+        ],
+    )?;
+
+    conn.execute(
+        "DELETE FROM attachments WHERE message_id = ?1",
+        params![message_id],
+    )?;
+    for att in attachments {
+        conn.execute(
+            r#"
+            INSERT INTO attachments (message_id, filename, mime_type, size_bytes, content_id)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            "#,
+            params![
+                message_id,
+                att.filename,
+                att.mime_type,
+                att.size_bytes as i64,
+                att.content_id
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+pub fn list_message_attachments(
+    conn: &Connection,
+    message_id: i64,
+) -> Result<Vec<AttachmentRecord>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, message_id, filename, mime_type, size_bytes, content_id
+        FROM attachments
+        WHERE message_id = ?1
+        ORDER BY id ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![message_id], |row| {
+        Ok(AttachmentRecord {
+            id: row.get(0)?,
+            message_id: row.get(1)?,
+            filename: row.get(2)?,
+            mime_type: row.get(3)?,
+            size_bytes: row.get::<_, i64>(4)? as u64,
+            content_id: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::schema::init_db;
+
+    #[test]
+    fn upsert_envelope_persists_message_id_and_updates_counts() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        init_db(&conn).expect("init db");
+
+        let acct = upsert_account(&conn, "a@example.com", "purelymail", "imap.purelymail.com", 993)
+            .expect("upsert account");
+        let inbox = upsert_folder(&conn, acct, "INBOX", "inbox", Some(10), 0)
+            .expect("upsert inbox");
+
+        let env = EnvelopeSummary {
+            uid: 42,
+            message_id: Some("<msg-42@example.com>".to_string()),
+            subject: "Hello".to_string(),
+            from_addr: "sender@example.com".to_string(),
+            to_addr: "a@example.com".to_string(),
+            date_utc: "2026-12-21T12:00:00Z".to_string(),
+            is_read: false,
+        };
+
+        assert!(upsert_envelope(&conn, acct, inbox, &env).unwrap());
+        assert!(!upsert_envelope(&conn, acct, inbox, &env).unwrap());
+        refresh_folder_counts(&conn, inbox).unwrap();
+
+        let stored_mid: Option<String> = conn
+            .query_row(
+                "SELECT message_id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                params![inbox, 42],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_mid.as_deref(), Some("<msg-42@example.com>"));
+
+        let folders = list_cached_folders(&conn).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].unread_count, 1);
+        assert_eq!(folders[0].total_count, 1);
+
+        let unified = get_unified_inbox_messages(&conn, 50, 0).unwrap();
+        assert_eq!(unified.len(), 1);
+        assert_eq!(unified[0].uid, 42);
+
+        // Save body + attachment and verify FTS5 matches newly cached body_text
+        let msg_id = unified[0].id;
+        let atts = vec![AttachmentMeta {
+            filename: "invoice.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            size_bytes: 2048,
+            content_id: None,
+        }];
+        save_message_body(
+            &conn,
+            msg_id,
+            "Secret uniquebodytoken inside cached message.",
+            Some("<p>Secret uniquebodytoken inside cached message.</p>"),
+            "Secret uniquebodytoken inside cached message.",
+            None,
+            "a@example.com",
+            &atts,
+        )
+        .unwrap();
+
+        let full = get_message_by_id(&conn, msg_id).unwrap().unwrap();
+        assert!(full.has_attachments);
+        assert_eq!(full.folder_name, "INBOX");
+        assert_eq!(list_message_attachments(&conn, msg_id).unwrap().len(), 1);
+
+        let fts_hits = crate::db::fts::search_messages(&conn, "uniquebodytoken", 10).unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].id, msg_id);
+    }
 }

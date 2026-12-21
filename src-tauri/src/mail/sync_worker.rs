@@ -45,9 +45,17 @@ pub async fn sync_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(
         .map_err(|e| e.to_string())?
     };
 
-    let folders = pimalaya_client::fetch_folders(&creds)
+    let mut session = pimalaya_client::connect_and_login(&creds)
         .await
         .map_err(|e| e.to_string())?;
+
+    let folders = match pimalaya_client::fetch_folders_on_session(&mut session).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = session.logout().await;
+            return Err(e.to_string());
+        }
+    };
 
     for folder in folders {
         let folder_id = {
@@ -63,8 +71,8 @@ pub async fn sync_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(
             .map_err(|e| e.to_string())?
         };
 
-        let (remote_uidvalidity, envelopes) = match pimalaya_client::fetch_envelopes_with_uidvalidity(
-            &creds,
+        let (remote_uidvalidity, envelopes) = match pimalaya_client::fetch_envelopes_on_session(
+            &mut session,
             &folder.name,
             INITIAL_FOLDER_LIMIT,
         )
@@ -95,6 +103,7 @@ pub async fn sync_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(
                     inserted += 1;
                 }
             }
+            let _ = queries::refresh_folder_counts(&conn, folder_id);
             inserted
         };
 
@@ -110,14 +119,15 @@ pub async fn sync_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(
         }
     }
 
+    let _ = session.logout().await;
     Ok(())
 }
 
-/// Ensure Gmail account is registered and its XOAUTH2 access token is fresh.
+/// Ensure Gmail account is registered, authenticate via XOAUTH2, and sync folders/envelopes.
 /// When syncing Gmail label-folders, messages are deduplicated by `Message-ID`
 /// and "Archive" is modeled as removing the `INBOX` label rather than deleting.
-pub async fn sync_gmail_once(_app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(), String> {
-    let (email, _access_token) = match auth_oauth::ensure_valid_access_token().await {
+pub async fn sync_gmail_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(), String> {
+    let (email, access_token) = match auth_oauth::ensure_valid_access_token().await {
         Ok(pair) => pair,
         Err(_) => {
             // Gmail OAuth2 tokens not yet configured in GNOME Keyring; skip silently.
@@ -125,9 +135,89 @@ pub async fn sync_gmail_once(_app: &AppHandle, db: &Arc<Mutex<Connection>>) -> R
         }
     };
 
-    let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-    queries::upsert_account(&conn, &email, "gmail", GMAIL_IMAP_HOST, GMAIL_IMAP_PORT)
-        .map_err(|e| e.to_string())?;
+    let account_id = {
+        let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::upsert_account(&conn, &email, "gmail", GMAIL_IMAP_HOST, GMAIL_IMAP_PORT)
+            .map_err(|e| e.to_string())?
+    };
+
+    let xoauth2_payload = auth_oauth::build_xoauth2_payload(&email, &access_token);
+    let mut session =
+        pimalaya_client::connect_xoauth2(GMAIL_IMAP_HOST, GMAIL_IMAP_PORT, xoauth2_payload)
+            .await
+            .map_err(|e| e.to_string())?;
+
+    let folders = match pimalaya_client::fetch_folders_on_session(&mut session).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = session.logout().await;
+            return Err(e.to_string());
+        }
+    };
+
+    for folder in folders {
+        let folder_id = {
+            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+            queries::upsert_folder(
+                &conn,
+                account_id,
+                &folder.name,
+                &folder.role,
+                None,
+                folder.unread_count,
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let (remote_uidvalidity, envelopes) = match pimalaya_client::fetch_envelopes_on_session(
+            &mut session,
+            &folder.name,
+            INITIAL_FOLDER_LIMIT,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => continue,
+        };
+
+        let new_count = {
+            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+
+            if let Some(remote_uv) = remote_uidvalidity {
+                let local_uv =
+                    queries::get_folder_uidvalidity(&conn, folder_id).map_err(|e| e.to_string())?;
+                if let Some(prev_uv) = local_uv {
+                    if prev_uv != remote_uv {
+                        let _ = queries::clear_folder_messages(&conn, folder_id);
+                    }
+                }
+                queries::set_folder_uidvalidity(&conn, folder_id, remote_uv)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let mut inserted = 0usize;
+            for env in &envelopes {
+                if let Ok(true) = queries::upsert_envelope(&conn, account_id, folder_id, env) {
+                    inserted += 1;
+                }
+            }
+            let _ = queries::refresh_folder_counts(&conn, folder_id);
+            inserted
+        };
+
+        if new_count > 0 {
+            let _ = app.emit(
+                "mail:updated",
+                MailUpdatedPayload {
+                    folder: folder.name,
+                    folder_id,
+                    new_messages: new_count,
+                },
+            );
+        }
+    }
+
+    let _ = session.logout().await;
     Ok(())
 }
 

@@ -16,12 +16,15 @@ pub const KEYRING_KEY_EMAIL: &str = "email";
 pub const KEYRING_KEY_TOKENS: &str = "tokens_json";
 
 pub const ENV_GOOGLE_CLIENT_ID: &str = "GNAMAIL_GOOGLE_CLIENT_ID";
+pub const ENV_GOOGLE_CLIENT_SECRET: &str = "GNAMAIL_GOOGLE_CLIENT_SECRET";
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 pub const GMAIL_SCOPES: &str = "https://mail.google.com/ email";
 pub const GMAIL_IMAP_HOST: &str = "imap.gmail.com";
 pub const GMAIL_IMAP_PORT: u16 = 993;
 pub const TOKEN_EXPIRY_SKEW_SECS: i64 = 60;
+pub const OAUTH_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
@@ -100,6 +103,49 @@ pub fn load_client_id() -> Result<String, OAuthError> {
         .ok_or(OAuthError::MissingClientId)
 }
 
+pub fn load_client_secret() -> Option<String> {
+    std::env::var(ENV_GOOGLE_CLIENT_SECRET)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn build_token_exchange_params<'a>(
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    code: &'a str,
+    redirect_uri: &'a str,
+    code_verifier: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut params = vec![
+        ("client_id", client_id),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", code_verifier),
+    ];
+    if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+        params.push(("client_secret", secret));
+    }
+    params
+}
+
+pub fn build_refresh_params<'a>(
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    refresh_token: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut params = vec![
+        ("client_id", client_id),
+        ("refresh_token", refresh_token),
+        ("grant_type", "refresh_token"),
+    ];
+    if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+        params.push(("client_secret", secret));
+    }
+    params
+}
+
 pub fn generate_pkce() -> Result<PkceChallenge, OAuthError> {
     let mut verifier_bytes = [0u8; 32];
     getrandom::getrandom(&mut verifier_bytes)
@@ -149,12 +195,20 @@ pub async fn bind_loopback_listener() -> Result<(TcpListener, String), OAuthErro
     Ok((listener, redirect_uri))
 }
 
-/// Accept a single HTTP callback on the loopback listener and extract the OAuth `code`.
-pub async fn listen_for_auth_code(
+/// Accept a single HTTP callback on the loopback listener within `timeout` and extract the OAuth `code`.
+pub async fn listen_for_auth_code_with_timeout(
     listener: TcpListener,
     expected_state: &str,
+    timeout: std::time::Duration,
 ) -> Result<String, OAuthError> {
-    let (mut socket, _) = listener.accept().await?;
+    let (mut socket, _) = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .map_err(|_| {
+            OAuthError::Protocol(format!(
+                "OAuth callback timed out after {} seconds",
+                timeout.as_secs()
+            ))
+        })??;
     let mut buf = [0u8; 4096];
     let n = socket.read(&mut buf).await?;
     let req = String::from_utf8_lossy(&buf[..n]);
@@ -200,24 +254,35 @@ pub async fn listen_for_auth_code(
     code.ok_or_else(|| OAuthError::Protocol("Missing authorization code".to_string()))
 }
 
+/// Accept a single HTTP callback on the loopback listener with the default 180s timeout.
+pub async fn listen_for_auth_code(
+    listener: TcpListener,
+    expected_state: &str,
+) -> Result<String, OAuthError> {
+    listen_for_auth_code_with_timeout(
+        listener,
+        expected_state,
+        std::time::Duration::from_secs(OAUTH_TIMEOUT_SECS),
+    )
+    .await
+}
+
 pub async fn exchange_code_for_tokens(
     client_id: &str,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<GmailTokenSet, OAuthError> {
+    let client_secret = load_client_secret();
+    let form = build_token_exchange_params(
+        client_id,
+        client_secret.as_deref(),
+        code,
+        redirect_uri,
+        code_verifier,
+    );
     let client = reqwest::Client::new();
-    let resp = client
-        .post(GOOGLE_TOKEN_URL)
-        .form(&[
-            ("client_id", client_id),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("grant_type", "authorization_code"),
-            ("code_verifier", code_verifier),
-        ])
-        .send()
-        .await?;
+    let resp = client.post(GOOGLE_TOKEN_URL).form(&form).send().await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -243,16 +308,10 @@ pub async fn refresh_access_token(
     client_id: &str,
     refresh_token: &str,
 ) -> Result<GmailTokenSet, OAuthError> {
+    let client_secret = load_client_secret();
+    let form = build_refresh_params(client_id, client_secret.as_deref(), refresh_token);
     let client = reqwest::Client::new();
-    let resp = client
-        .post(GOOGLE_TOKEN_URL)
-        .form(&[
-            ("client_id", client_id),
-            ("refresh_token", refresh_token),
-            ("grant_type", "refresh_token"),
-        ])
-        .send()
-        .await?;
+    let resp = client.post(GOOGLE_TOKEN_URL).form(&form).send().await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -268,6 +327,34 @@ pub async fn refresh_access_token(
         refresh_token: body.refresh_token.unwrap_or_else(|| refresh_token.to_string()),
         expires_at_unix: now_unix_secs() + body.expires_in,
     })
+}
+
+#[derive(Deserialize)]
+struct UserInfoResponse {
+    email: String,
+}
+
+/// Fetch the authenticated user's email address from Google's OpenID Connect userinfo endpoint.
+pub async fn fetch_google_email(access_token: &str) -> Result<String, OAuthError> {
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(GOOGLE_USERINFO_URL)
+        .bearer_auth(access_token)
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        return Err(OAuthError::Protocol(format!(
+            "Userinfo fetch failed with HTTP {}",
+            resp.status()
+        )));
+    }
+    let body: UserInfoResponse = resp.json().await?;
+    Ok(body.email)
+}
+
+pub fn has_gmail_credentials() -> bool {
+    load_gmail_email().is_ok() && load_gmail_tokens().is_ok()
 }
 
 pub fn store_gmail_tokens(email: &str, tokens: &GmailTokenSet) -> Result<(), OAuthError> {
@@ -334,5 +421,36 @@ mod tests {
     fn xoauth2_payload_matches_rfc_format() {
         let payload = build_xoauth2_payload("user@gmail.com", "tok123");
         assert_eq!(payload, "user=user@gmail.com\x01auth=Bearer tok123\x01\x01");
+    }
+
+    #[test]
+    fn optional_client_secret_included_only_when_present() {
+        let without = build_token_exchange_params("cid", None, "c", "http://127.0.0.1:1", "v");
+        assert!(!without.iter().any(|(k, _)| *k == "client_secret"));
+
+        let with = build_token_exchange_params("cid", Some("sec"), "c", "http://127.0.0.1:1", "v");
+        assert!(with.iter().any(|(k, v)| *k == "client_secret" && *v == "sec"));
+
+        let refresh_without = build_refresh_params("cid", None, "rt");
+        assert!(!refresh_without.iter().any(|(k, _)| *k == "client_secret"));
+
+        let refresh_with = build_refresh_params("cid", Some("sec"), "rt");
+        assert!(refresh_with
+            .iter()
+            .any(|(k, v)| *k == "client_secret" && *v == "sec"));
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_times_out_cleanly() {
+        let (listener, _uri) = bind_loopback_listener().await.expect("bind loopback");
+        let res = listen_for_auth_code_with_timeout(
+            listener,
+            "expected-state",
+            std::time::Duration::from_millis(40),
+        )
+        .await;
+        assert!(res.is_err());
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("timed out"), "unexpected error: {}", msg);
     }
 }

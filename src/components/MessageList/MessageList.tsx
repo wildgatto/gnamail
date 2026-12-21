@@ -1,10 +1,17 @@
 import { useRef, useState } from "react";
-import type { EnvelopeSummary } from "../../types/mail";
+import type { CachedMessage } from "../../types/mail";
+
+export type MessageListItem = Pick<
+  CachedMessage,
+  "id" | "folder_id" | "uid" | "subject" | "from_addr" | "date_utc" | "is_read"
+> & {
+  snippet?: string;
+};
 
 interface MessageListProps {
-  messages: EnvelopeSummary[];
-  selectedUid: number | null;
-  onSelect: (uid: number) => void;
+  messages: MessageListItem[];
+  selectedMessageId: number | null;
+  onSelect: (id: number) => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
@@ -31,7 +38,7 @@ function formatShortDate(iso: string): string {
 
 export function MessageList({
   messages,
-  selectedUid,
+  selectedMessageId,
   onSelect,
   searchQuery,
   onSearchChange,
@@ -71,17 +78,22 @@ export function MessageList({
         {loading && messages.length === 0 ? (
           <div className="p-4 text-sm text-slate-500">Loading messages...</div>
         ) : messages.length === 0 ? (
-          <div className="p-4 text-sm text-slate-500">No messages in this folder.</div>
+          <div className="p-4 text-sm text-slate-500">
+            {searchQuery.trim() ? "No matching messages." : "No messages in this folder."}
+          </div>
         ) : (
           <div style={{ height: totalHeight, position: "relative" }}>
             {visible.map((env, idx) => {
               const absoluteIndex = startIndex + idx;
-              const selected = env.uid === selectedUid;
+              const selected = env.id === selectedMessageId;
+              const previewText = env.snippet?.trim()
+                ? env.snippet
+                : "Open message to load preview";
               return (
                 <button
-                  key={env.uid}
+                  key={env.id}
                   type="button"
-                  onClick={() => onSelect(env.uid)}
+                  onClick={() => onSelect(env.id)}
                   style={{
                     position: "absolute",
                     top: absoluteIndex * ROW_HEIGHT,
@@ -105,7 +117,13 @@ export function MessageList({
                         {!env.is_read && (
                           <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-blue-600" />
                         )}
-                        <span className={env.is_read ? "truncate font-normal" : "truncate font-semibold text-slate-900 dark:text-white"}>
+                        <span
+                          className={
+                            env.is_read
+                              ? "truncate font-normal"
+                              : "truncate font-semibold text-slate-900 dark:text-white"
+                          }
+                        >
                           {env.from_addr}
                         </span>
                       </span>
@@ -123,7 +141,7 @@ export function MessageList({
                       {env.subject}
                     </div>
                     <div className="truncate text-[11px] text-slate-400 dark:text-slate-500">
-                      UID #{env.uid}
+                      {previewText}
                     </div>
                   </div>
                 </button>

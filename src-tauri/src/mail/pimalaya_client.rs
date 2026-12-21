@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_imap::types::Flag;
 use futures_util::TryStreamExt;
 use keyring::Entry;
-use mail_parser::MessageParser;
+use mail_parser::{MessageParser, MimeHeaders};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
@@ -51,11 +51,33 @@ pub struct FolderInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvelopeSummary {
     pub uid: u32,
+    pub message_id: Option<String>,
     pub subject: String,
     pub from_addr: String,
+    pub to_addr: String,
     pub date_utc: String,
     pub is_read: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub content_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedMessageBody {
+    pub message_id: Option<String>,
+    pub to_addr: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub snippet: String,
+    pub attachments: Vec<AttachmentMeta>,
+}
+
+pub type ImapSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>;
 
 pub fn has_purelymail_credentials() -> Result<bool, MailError> {
     let email_entry = Entry::new(KEYRING_SERVICE, KEYRING_USER_EMAIL)?;
@@ -72,35 +94,67 @@ pub fn load_purelymail_credentials() -> Result<PurelymailCredentials, MailError>
     })
 }
 
-async fn connect_and_login(
-    creds: &PurelymailCredentials,
-) -> Result<async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>, MailError> {
+struct XOAuth2Authenticator(String);
+
+impl async_imap::Authenticator for XOAuth2Authenticator {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        self.0.clone()
+    }
+}
+
+async fn connect_tls(host: &str, port: u16) -> Result<tokio_rustls::client::TlsStream<TcpStream>, MailError> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let tls_config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let tls_config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| MailError::Imap(format!("TLS config error: {}", e)))?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(tls_config));
 
-    let addr = format!("{}:{}", PURELYMAIL_IMAP_HOST, PURELYMAIL_IMAP_PORT);
+    let addr = format!("{}:{}", host, port);
     let tcp = TcpStream::connect(&addr)
         .await
         .map_err(|e| MailError::Imap(format!("TCP connect to {} failed: {}", addr, e)))?;
 
-    let server_name = ServerName::try_from(PURELYMAIL_IMAP_HOST)
+    let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| MailError::Imap(format!("Invalid TLS server name: {}", e)))?;
 
-    let tls_stream = connector
+    connector
         .connect(server_name, tcp)
         .await
-        .map_err(|e| MailError::Imap(format!("TLS handshake failed: {}", e)))?;
+        .map_err(|e| MailError::Imap(format!("TLS handshake failed: {}", e)))
+}
 
+pub async fn connect_and_login(
+    creds: &PurelymailCredentials,
+) -> Result<ImapSession, MailError> {
+    let tls_stream = connect_tls(PURELYMAIL_IMAP_HOST, PURELYMAIL_IMAP_PORT).await?;
     let client = async_imap::Client::new(tls_stream);
     let session = client
         .login(&creds.email, &creds.app_password)
         .await
         .map_err(|(e, _)| MailError::Imap(format!("IMAP login failed: {}", e)))?;
+
+    Ok(session)
+}
+
+pub async fn connect_xoauth2(
+    host: &str,
+    port: u16,
+    xoauth2_payload: String,
+) -> Result<ImapSession, MailError> {
+    let tls_stream = connect_tls(host, port).await?;
+    let client = async_imap::Client::new(tls_stream);
+    let auth = XOAuth2Authenticator(xoauth2_payload);
+    let session = client
+        .authenticate("XOAUTH2", auth)
+        .await
+        .map_err(|(e, _)| MailError::Imap(format!("IMAP XOAUTH2 login failed: {}", e)))?;
 
     Ok(session)
 }
@@ -119,9 +173,7 @@ fn infer_folder_role(name: &str) -> String {
     .to_string()
 }
 
-pub async fn fetch_folders(creds: &PurelymailCredentials) -> Result<Vec<FolderInfo>, MailError> {
-    let mut session = connect_and_login(creds).await?;
-
+pub async fn fetch_folders_on_session(session: &mut ImapSession) -> Result<Vec<FolderInfo>, MailError> {
     let names: Vec<_> = session
         .list(None, Some("*"))
         .await
@@ -143,8 +195,14 @@ pub async fn fetch_folders(creds: &PurelymailCredentials) -> Result<Vec<FolderIn
         })
         .collect();
 
-    let _ = session.logout().await;
     Ok(folders)
+}
+
+pub async fn fetch_folders(creds: &PurelymailCredentials) -> Result<Vec<FolderInfo>, MailError> {
+    let mut session = connect_and_login(creds).await?;
+    let res = fetch_folders_on_session(&mut session).await;
+    let _ = session.logout().await;
+    res
 }
 
 pub async fn fetch_envelopes(
@@ -162,7 +220,16 @@ pub async fn fetch_envelopes_with_uidvalidity(
     limit: usize,
 ) -> Result<(Option<u32>, Vec<EnvelopeSummary>), MailError> {
     let mut session = connect_and_login(creds).await?;
+    let res = fetch_envelopes_on_session(&mut session, folder, limit).await;
+    let _ = session.logout().await;
+    res
+}
 
+pub async fn fetch_envelopes_on_session(
+    session: &mut ImapSession,
+    folder: &str,
+    limit: usize,
+) -> Result<(Option<u32>, Vec<EnvelopeSummary>), MailError> {
     let mailbox = session
         .select(folder)
         .await
@@ -171,7 +238,6 @@ pub async fn fetch_envelopes_with_uidvalidity(
     let uidvalidity = mailbox.uid_validity;
     let total = mailbox.exists;
     if total == 0 || limit == 0 {
-        let _ = session.logout().await;
         return Ok((uidvalidity, Vec::new()));
     }
 
@@ -194,35 +260,58 @@ pub async fn fetch_envelopes_with_uidvalidity(
             let uid = fetch.uid?;
             let is_read = fetch.flags().any(|f| matches!(f, Flag::Seen));
 
-            let (subject, from_addr, date_utc) = if let Some(header_bytes) = fetch.header() {
-                if let Some(msg) = parser.parse(header_bytes) {
-                    let subj = msg.subject().unwrap_or("(No Subject)").to_string();
-                    let from = msg
-                        .from()
-                        .and_then(|addr| addr.first())
-                        .map(|a| match (a.name(), a.address()) {
-                            (Some(n), Some(e)) if !n.is_empty() => format!("{} <{}>", n, e),
-                            (_, Some(e)) => e.to_string(),
-                            (Some(n), None) => n.to_string(),
-                            _ => "(Unknown)".to_string(),
-                        })
-                        .unwrap_or_else(|| "(Unknown)".to_string());
-                    let date = msg
-                        .date()
-                        .map(|d| d.to_rfc3339())
-                        .unwrap_or_default();
-                    (subj, from, date)
+            let (message_id, subject, from_addr, to_addr, date_utc) =
+                if let Some(header_bytes) = fetch.header() {
+                    if let Some(msg) = parser.parse(header_bytes) {
+                        let mid = msg.message_id().map(|s| s.to_string());
+                        let subj = msg.subject().unwrap_or("(No Subject)").to_string();
+                        let from = msg
+                            .from()
+                            .and_then(|addr| addr.first())
+                            .map(|a| match (a.name(), a.address()) {
+                                (Some(n), Some(e)) if !n.is_empty() => format!("{} <{}>", n, e),
+                                (_, Some(e)) => e.to_string(),
+                                (Some(n), None) => n.to_string(),
+                                _ => "(Unknown)".to_string(),
+                            })
+                            .unwrap_or_else(|| "(Unknown)".to_string());
+                        let to = msg
+                            .to()
+                            .and_then(|addr| addr.first())
+                            .map(|a| match (a.name(), a.address()) {
+                                (Some(n), Some(e)) if !n.is_empty() => format!("{} <{}>", n, e),
+                                (_, Some(e)) => e.to_string(),
+                                (Some(n), None) => n.to_string(),
+                                _ => String::new(),
+                            })
+                            .unwrap_or_default();
+                        let date = msg.date().map(|d| d.to_rfc3339()).unwrap_or_default();
+                        (mid, subj, from, to, date)
+                    } else {
+                        (
+                            None,
+                            "(Unparseable)".to_string(),
+                            "(Unknown)".to_string(),
+                            String::new(),
+                            String::new(),
+                        )
+                    }
                 } else {
-                    ("(Unparseable)".to_string(), "(Unknown)".to_string(), String::new())
-                }
-            } else {
-                ("(No Header)".to_string(), "(Unknown)".to_string(), String::new())
-            };
+                    (
+                        None,
+                        "(No Header)".to_string(),
+                        "(Unknown)".to_string(),
+                        String::new(),
+                        String::new(),
+                    )
+                };
 
             Some(EnvelopeSummary {
                 uid,
+                message_id,
                 subject,
                 from_addr,
+                to_addr,
                 date_utc,
                 is_read,
             })
@@ -232,6 +321,149 @@ pub async fn fetch_envelopes_with_uidvalidity(
     // Newest first (highest UID first)
     envelopes.sort_by(|a, b| b.uid.cmp(&a.uid));
 
-    let _ = session.logout().await;
     Ok((uidvalidity, envelopes))
+}
+
+fn make_snippet(text: &str, max_chars: usize) -> String {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", snippet)
+    } else {
+        snippet
+    }
+}
+
+pub fn parse_rfc5322_body(raw: &[u8]) -> Result<ParsedMessageBody, MailError> {
+    let msg = MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| MailError::Imap("Failed to parse RFC 5322 message".to_string()))?;
+
+    let message_id = msg.message_id().map(|s| s.to_string());
+    let to_addr = msg
+        .to()
+        .and_then(|addr| addr.first())
+        .map(|a| match (a.name(), a.address()) {
+            (Some(n), Some(e)) if !n.is_empty() => format!("{} <{}>", n, e),
+            (_, Some(e)) => e.to_string(),
+            (Some(n), None) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+
+    let body_text = msg.body_text(0).map(|s| s.into_owned()).unwrap_or_default();
+    let body_html = msg.body_html(0).map(|s| s.into_owned());
+    let snippet = make_snippet(&body_text, 160);
+
+    let attachments = msg
+        .attachments()
+        .map(|att| {
+            let filename = att
+                .attachment_name()
+                .unwrap_or("attachment")
+                .to_string();
+            let mime_type = att
+                .content_type()
+                .map(|ct| match ct.subtype() {
+                    Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                    None => ct.ctype().to_string(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let size_bytes = att.contents().len() as u64;
+            let content_id = att.content_id().map(|s| s.to_string());
+            AttachmentMeta {
+                filename,
+                mime_type,
+                size_bytes,
+                content_id,
+            }
+        })
+        .collect();
+
+    Ok(ParsedMessageBody {
+        message_id,
+        to_addr,
+        body_text,
+        body_html,
+        snippet,
+        attachments,
+    })
+}
+
+pub async fn fetch_message_body(
+    creds: &PurelymailCredentials,
+    folder: &str,
+    uid: u32,
+) -> Result<ParsedMessageBody, MailError> {
+    let mut session = connect_and_login(creds).await?;
+
+    session
+        .select(folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP SELECT '{}' failed: {}", folder, e)))?;
+
+    let uid_str = uid.to_string();
+    let fetches: Vec<_> = session
+        .uid_fetch(&uid_str, "BODY.PEEK[]")
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP UID FETCH {} failed: {}", uid, e)))?
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP UID FETCH stream failed: {}", e)))?;
+
+    let _ = session.logout().await;
+
+    let raw = fetches
+        .into_iter()
+        .find_map(|f| f.body().map(|b| b.to_vec()))
+        .ok_or_else(|| MailError::Imap(format!("Message body not found for UID {}", uid)))?;
+
+    parse_rfc5322_body(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multipart_alternative_and_attachment_metadata() {
+        let raw = concat!(
+            "From: Alice <alice@example.com>\r\n",
+            "To: Bob <bob@example.com>\r\n",
+            "Message-ID: <test-123@example.com>\r\n",
+            "Subject: Multipart Test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n",
+            "\r\n",
+            "--MIX\r\n",
+            "Content-Type: multipart/alternative; boundary=\"ALT\"\r\n",
+            "\r\n",
+            "--ALT\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Hello   plain   world!\r\n",
+            "--ALT\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>Hello <b>HTML</b> world!</p>\r\n",
+            "--ALT--\r\n",
+            "--MIX\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"notes.txt\"\r\n",
+            "\r\n",
+            "attachment contents\r\n",
+            "--MIX--\r\n"
+        );
+
+        let parsed = parse_rfc5322_body(raw.as_bytes()).expect("parse mime");
+        assert_eq!(parsed.message_id.as_deref(), Some("test-123@example.com"));
+        assert!(parsed.body_text.contains("Hello   plain   world!"));
+        assert_eq!(parsed.snippet, "Hello plain world!");
+        assert!(parsed.body_html.as_deref().unwrap().contains("<b>HTML</b>"));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "notes.txt");
+        assert_eq!(parsed.attachments[0].mime_type, "text/plain");
+        assert!(parsed.attachments[0].size_bytes > 0);
+    }
 }

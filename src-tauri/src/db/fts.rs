@@ -13,6 +13,22 @@ pub struct SearchResult {
     pub rank: f64,
 }
 
+/// Sanitize raw user input into a safe FTS5 query by quoting each whitespace-delimited token.
+/// Prevents syntax errors from hyphenated words, unclosed quotes, colons, or trailing operators.
+pub fn sanitize_fts_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter_map(|token| {
+            let escaped = token.replace('"', "\"\"");
+            if escaped.is_empty() {
+                None
+            } else {
+                Some(format!("\"{}\"", escaped))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Run an FTS5 full-text search across subject, from_addr, and body_text,
 /// returning results ordered by BM25 relevance rank (lower is better in SQLite FTS5).
 pub fn search_messages(
@@ -20,8 +36,8 @@ pub fn search_messages(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchResult>> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    let safe_query = sanitize_fts_query(query);
+    if safe_query.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -37,7 +53,7 @@ pub fn search_messages(
         "#,
     )?;
 
-    let rows = stmt.query_map(params![trimmed, limit as i64], |row| {
+    let rows = stmt.query_map(params![safe_query, limit as i64], |row| {
         Ok(SearchResult {
             id: row.get(0)?,
             folder_id: row.get(1)?,
@@ -119,5 +135,35 @@ mod tests {
         // Delete trigger test
         clear_folder_messages(&conn, inbox).expect("clear folder");
         assert!(search_messages(&conn, "receipt", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fts5_handles_special_characters_without_syntax_error() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        init_db(&conn).expect("init db");
+
+        let acct = upsert_account(&conn, "me@example.com", "purelymail", "imap.purelymail.com", 993)
+            .expect("upsert account");
+        let inbox = upsert_folder(&conn, acct, "INBOX", "inbox", Some(1), 0)
+            .expect("upsert folder");
+
+        upsert_message(
+            &conn,
+            acct,
+            inbox,
+            1,
+            "Follow-up: Q4 report",
+            "boss@example.com",
+            "2026-12-21T10:00:00Z",
+            "See the follow-up notes.",
+            false,
+        )
+        .expect("insert msg");
+
+        for weird in ["follow-up", "\"unclosed", "report AND", "Q4:test", "OR"] {
+            let res = search_messages(&conn, weird, 10);
+            assert!(res.is_ok(), "query '{}' should not fail: {:?}", weird, res);
+        }
+        assert_eq!(search_messages(&conn, "follow-up", 10).unwrap().len(), 1);
     }
 }

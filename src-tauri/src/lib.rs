@@ -36,8 +36,14 @@ pub fn run() {
             commands::list_folders,
             commands::list_envelopes,
             commands::check_purelymail_credentials,
+            commands::check_gmail_credentials,
+            commands::start_gmail_oauth,
+            commands::list_cached_folders,
             commands::get_cached_messages,
+            commands::get_unified_inbox_messages,
+            commands::trigger_sync,
             commands::search_messages,
+            commands::get_message_body,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GnáMail");
