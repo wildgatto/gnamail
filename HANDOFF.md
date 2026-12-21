@@ -51,6 +51,17 @@
   - `npm run build` passes (`tsc && vite build`).
   - `cargo test` in `src-tauri/` passes (13 passed, 0 failed — includes Gmail `infer_folder_role` and `list_cached_folders` account metadata tests).
   - `cargo check` in `src-tauri/` passes (1 deprecation warning for `rustls::crypto::ring::default_provider`).
+- Prepared cross-platform builds & packaging (Fedora `.rpm`, CachyOS/Arch `PKGBUILD`, AppImage, macOS `.dmg`):
+  - `src-tauri/Cargo.toml`: target-specific `keyring` dependencies (`sync-secret-service` + `vendored` on Linux, `apple-native` on macOS).
+  - `src-tauri/src/commands.rs`: added `open_external_url` (`open` on macOS, `xdg-open` on Linux) and `save_purelymail_credentials` command triggering `sync_worker::sync_once`.
+  - `src-tauri/src/mail/pimalaya_client.rs`: added `save_purelymail_credentials(email, app_password)` (stores in OS keyring under `gnamail.purelymail`, never logs plaintext).
+  - `src/components/Sidebar/Sidebar.tsx` & `src/App.tsx`: added "Connect Purelymail" button and lightweight credential modal (email + app password).
+  - `src-tauri/icons/` & `src-tauri/tauri.conf.json`: generated 1024x1024 icon via Python and ran `cargo tauri icon`; configured `bundle.icon`, `bundle.category` (`"Productivity"`), `productName` (`"GnaMail"` for RPM compatibility; window title remains `"GnáMail"`), and `bundle.linux.rpm.depends` (`["webkit2gtk4.1", "libsecret"]`).
+  - `packaging/arch/PKGBUILD`: Arch/CachyOS build recipe installing `/usr/bin/gnamail`, icons, and `.desktop` entry with `Categories=Network;Email;`.
+  - `.github/workflows/release.yml`: GitHub Actions release matrix (`ubuntu-24.04` `.rpm`/`.AppImage`, `macos-latest` `.dmg`) triggered on `v*` tags or `workflow_dispatch`.
+- Local release bundles built with `NO_STRIP=true cargo tauri build --bundles rpm,appimage`:
+  - `src-tauri/target/release/bundle/rpm/GnaMail-0.1.0-1.x86_64.rpm` (6.90 MiB)
+  - `src-tauri/target/release/bundle/appimage/GnaMail_0.1.0_amd64.AppImage` (85.99 MiB)
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 
 ## Google Cloud Console Setup (Gmail OAuth2 Local Testing)

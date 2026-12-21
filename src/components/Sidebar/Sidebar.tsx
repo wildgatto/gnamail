@@ -9,6 +9,7 @@ interface SidebarProps {
   activeSection: AppSection;
   onSelectSection: (section: AppSection) => void;
   purelymailConnected: boolean | null;
+  onOpenPurelymailModal: () => void;
   gmailConnected: boolean | null;
   gmailConnecting: boolean;
   onConnectGmail: () => void;
@@ -21,6 +22,7 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   purelymailConnected,
+  onOpenPurelymailModal,
   gmailConnected,
   gmailConnecting,
   onConnectGmail,
@@ -47,7 +49,17 @@ export function Sidebar({
               />
               Purelymail
             </span>
-            <span>{purelymailConnected ? "Connected" : "No keyring"}</span>
+            {purelymailConnected ? (
+              <span>Connected</span>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenPurelymailModal}
+                className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+              >
+                Connect Purelymail
+              </button>
+            )}
           </div>
           <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
             <span className="flex items-center gap-1.5">

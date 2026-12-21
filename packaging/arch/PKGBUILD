@@ -1,0 +1,35 @@
+# Maintainer: wildgatto
+pkgname=gnamail
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native 3-pane email and calendar client built with Tauri 2, Rust, and React"
+arch=('x86_64' 'aarch64')
+url="https://github.com/wildgatto/gnamail"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsecret')
+makedepends=('rust' 'cargo' 'nodejs' 'npm')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/wildgatto/gnamail/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  npm ci
+  npx tauri build --no-bundle
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 "src-tauri/target/release/gnamail" "$pkgdir/usr/bin/gnamail"
+  install -Dm644 "src-tauri/icons/128x128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/gnamail.png"
+  install -Dm644 "src-tauri/icons/32x32.png" "$pkgdir/usr/share/icons/hicolor/32x32/apps/gnamail.png"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/gnamail.desktop" <<'EOF'
+[Desktop Entry]
+Name=GnáMail
+Comment=Native 3-pane email and calendar client
+Exec=gnamail
+Icon=gnamail
+Terminal=false
+Type=Application
+Categories=Network;Email;
+EOF
+}

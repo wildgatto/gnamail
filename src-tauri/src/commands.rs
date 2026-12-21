@@ -26,9 +26,40 @@ pub struct MessageBodyResponse {
     pub attachments: Vec<AttachmentRecord>,
 }
 
+fn open_external_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(target_os = "linux")]
+    let cmd = "xdg-open";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return Err("Opening external URLs is only supported on Linux and macOS.".to_string());
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        std::process::Command::new(cmd)
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser with {}: {}", cmd, e))?;
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub async fn check_purelymail_credentials() -> Result<bool, String> {
     pimalaya_client::has_purelymail_credentials().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_purelymail_credentials(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    email: String,
+    app_password: String,
+) -> Result<(), String> {
+    pimalaya_client::save_purelymail_credentials(&email, &app_password)
+        .map_err(|e| e.to_string())?;
+    let db = Arc::clone(&state.0);
+    sync_worker::sync_once(&app, &db).await
 }
 
 #[tauri::command]
@@ -49,10 +80,7 @@ pub async fn start_gmail_oauth(app: AppHandle, state: State<'_, DbState>) -> Res
         auth_oauth::build_auth_url(&client_id, &redirect_uri, &oauth_state, &pkce.challenge)
             .map_err(|e| e.to_string())?;
 
-    let _ = std::process::Command::new("xdg-open")
-        .arg(&auth_url)
-        .spawn()
-        .map_err(|e| format!("Failed to open browser with xdg-open: {}", e))?;
+    open_external_url(&auth_url)?;
 
     let code = auth_oauth::listen_for_auth_code(listener, &oauth_state)
         .await

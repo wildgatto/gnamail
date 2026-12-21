@@ -36,6 +36,7 @@ pub fn run() {
             commands::list_folders,
             commands::list_envelopes,
             commands::check_purelymail_credentials,
+            commands::save_purelymail_credentials,
             commands::check_gmail_credentials,
             commands::start_gmail_oauth,
             commands::list_cached_folders,

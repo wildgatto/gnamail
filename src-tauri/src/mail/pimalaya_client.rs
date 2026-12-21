@@ -85,6 +85,18 @@ pub fn has_purelymail_credentials() -> Result<bool, MailError> {
     Ok(email_entry.get_password().is_ok() && pass_entry.get_password().is_ok())
 }
 
+pub fn save_purelymail_credentials(email: &str, app_password: &str) -> Result<(), MailError> {
+    let trimmed_email = email.trim();
+    if trimmed_email.is_empty() || app_password.is_empty() {
+        return Err(MailError::Imap(
+            "Email and app password are required.".to_string(),
+        ));
+    }
+    Entry::new(KEYRING_SERVICE, KEYRING_USER_EMAIL)?.set_password(trimmed_email)?;
+    Entry::new(KEYRING_SERVICE, KEYRING_USER_PASSWORD)?.set_password(app_password)?;
+    Ok(())
+}
+
 pub fn load_purelymail_credentials() -> Result<PurelymailCredentials, MailError> {
     let email = Entry::new(KEYRING_SERVICE, KEYRING_USER_EMAIL)?.get_password()?;
     let app_password = Entry::new(KEYRING_SERVICE, KEYRING_USER_PASSWORD)?.get_password()?;

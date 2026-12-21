@@ -15,6 +15,11 @@ export function App() {
   const [hasCreds, setHasCreds] = useState<boolean | null>(null);
   const [hasGmailCreds, setHasGmailCreds] = useState<boolean | null>(null);
   const [gmailConnecting, setGmailConnecting] = useState<boolean>(false);
+  const [showPmModal, setShowPmModal] = useState<boolean>(false);
+  const [pmEmail, setPmEmail] = useState<string>("");
+  const [pmPassword, setPmPassword] = useState<string>("");
+  const [pmSaving, setPmSaving] = useState<boolean>(false);
+  const [pmError, setPmError] = useState<string | null>(null);
   const [folders, setFolders] = useState<FolderRecord[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<"UNIFIED_INBOX" | number>(
     "UNIFIED_INBOX"
@@ -112,6 +117,35 @@ export function App() {
       .finally(() => setLoading(false));
   }, [loadFolders]);
 
+  const handleSavePurelymail = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!pmEmail.trim() || !pmPassword) {
+        setPmError("Email and app password are required.");
+        return;
+      }
+      setPmSaving(true);
+      setPmError(null);
+      try {
+        await invoke("save_purelymail_credentials", {
+          email: pmEmail.trim(),
+          appPassword: pmPassword,
+        });
+        setHasCreds(true);
+        setShowPmModal(false);
+        setPmPassword("");
+        showToast(`Connected Purelymail: ${pmEmail.trim()}`);
+        const latest = await loadFolders();
+        await loadMessagesForSelection(selectedFolder, latest, debouncedQuery);
+      } catch (err) {
+        setPmError(String(err));
+      } finally {
+        setPmSaving(false);
+      }
+    },
+    [pmEmail, pmPassword, selectedFolder, debouncedQuery, loadFolders, loadMessagesForSelection]
+  );
+
   const handleConnectGmail = useCallback(async () => {
     setGmailConnecting(true);
     setError(null);
@@ -198,10 +232,21 @@ export function App() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {hasCreds === false && !loading && (
-        <div className="border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          No Purelymail credentials found in GNOME Keyring (service{" "}
-          <code>gnamail.purelymail</code>). Store <code>email</code> and{" "}
-          <code>app_password</code> via Secret Service to sync live mail.
+        <div className="flex items-center justify-between border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+          <span>
+            No Purelymail credentials found in keyring (service{" "}
+            <code>gnamail.purelymail</code>).
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setPmError(null);
+              setShowPmModal(true);
+            }}
+            className="rounded bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-700"
+          >
+            Connect Purelymail
+          </button>
         </div>
       )}
 
@@ -219,6 +264,10 @@ export function App() {
           activeSection={activeSection}
           onSelectSection={setActiveSection}
           purelymailConnected={hasCreds}
+          onOpenPurelymailModal={() => {
+            setPmError(null);
+            setShowPmModal(true);
+          }}
           gmailConnected={hasGmailCreds}
           gmailConnecting={gmailConnecting}
           onConnectGmail={handleConnectGmail}
@@ -255,6 +304,68 @@ export function App() {
           </div>
         )}
       </div>
+
+      {showPmModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form
+            onSubmit={handleSavePurelymail}
+            className="w-full max-w-sm rounded-lg border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900"
+          >
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Connect Purelymail
+            </h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Credentials are stored securely in your OS keyring (
+              <code>gnamail.purelymail</code>).
+            </p>
+            {pmError && (
+              <div className="mt-3 rounded border border-red-300 bg-red-50 px-2.5 py-1.5 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200">
+                {pmError}
+              </div>
+            )}
+            <label className="mt-3 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Email
+              <input
+                type="email"
+                required
+                autoFocus
+                value={pmEmail}
+                onChange={(e) => setPmEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+            <label className="mt-3 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              App Password
+              <input
+                type="password"
+                required
+                value={pmPassword}
+                onChange={(e) => setPmPassword(e.target.value)}
+                placeholder="••••••••••••••••"
+                className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={pmSaving}
+                onClick={() => setShowPmModal(false)}
+                className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={pmSaving}
+                className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {pmSaving ? "Connecting..." : "Save & Sync"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {toast && (
         <div className="fixed right-4 bottom-4 rounded bg-slate-900 px-3 py-2 text-xs text-white shadow-lg dark:bg-slate-100 dark:text-slate-900">
