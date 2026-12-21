@@ -9,6 +9,7 @@ pub struct SearchResult {
     pub subject: String,
     pub from_addr: String,
     pub date_utc: String,
+    pub snippet: String,
     pub is_read: bool,
     pub rank: f64,
 }
@@ -43,7 +44,7 @@ pub fn search_messages(
 
     let mut stmt = conn.prepare(
         r#"
-        SELECT m.id, m.folder_id, m.uid, m.subject, m.from_addr, m.date_utc, m.is_read,
+        SELECT m.id, m.folder_id, m.uid, m.subject, m.from_addr, m.date_utc, m.snippet, m.is_read,
                bm25(messages_fts) AS rank
         FROM messages_fts
         JOIN messages m ON m.id = messages_fts.rowid
@@ -61,8 +62,9 @@ pub fn search_messages(
             subject: row.get(3)?,
             from_addr: row.get(4)?,
             date_utc: row.get(5)?,
-            is_read: row.get::<_, i64>(6)? != 0,
-            rank: row.get(7)?,
+            snippet: row.get(6)?,
+            is_read: row.get::<_, i64>(7)? != 0,
+            rank: row.get(8)?,
         })
     })?;
 

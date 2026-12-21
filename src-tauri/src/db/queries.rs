@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 use crate::mail::pimalaya_client::{AttachmentMeta, EnvelopeSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: i64,
+    pub email: String,
+    pub provider: String,
+    pub display_name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderRecord {
     pub id: i64,
     pub account_id: i64,
@@ -37,6 +47,8 @@ pub struct FullMessageRecord {
     pub account_id: i64,
     pub account_email: String,
     pub account_provider: String,
+    pub imap_host: String,
+    pub imap_port: u16,
     pub folder_id: i64,
     pub folder_name: String,
     pub uid: u32,
@@ -59,6 +71,27 @@ pub struct AttachmentRecord {
     pub mime_type: String,
     pub size_bytes: u64,
     pub content_id: Option<String>,
+}
+
+pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, email, provider, display_name, imap_host, imap_port FROM accounts ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(AccountRecord {
+            id: row.get(0)?,
+            email: row.get(1)?,
+            provider: row.get(2)?,
+            display_name: row.get(3)?,
+            imap_host: row.get(4)?,
+            imap_port: row.get::<_, i64>(5)? as u16,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn delete_account(conn: &Connection, account_id: i64) -> Result<usize> {
+    conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
 }
 
 pub fn upsert_account(
@@ -360,7 +393,7 @@ pub fn get_cached_messages(
 pub fn get_message_by_id(conn: &Connection, message_id: i64) -> Result<Option<FullMessageRecord>> {
     conn.query_row(
         r#"
-        SELECT m.id, m.account_id, a.email, a.provider, m.folder_id, f.name,
+        SELECT m.id, m.account_id, a.email, a.provider, a.imap_host, a.imap_port, m.folder_id, f.name,
                m.uid, m.subject, m.from_addr, m.to_addr, m.date_utc,
                m.snippet, m.body_text, m.body_html, m.is_read, m.has_attachments
         FROM messages m
@@ -375,18 +408,20 @@ pub fn get_message_by_id(conn: &Connection, message_id: i64) -> Result<Option<Fu
                 account_id: row.get(1)?,
                 account_email: row.get(2)?,
                 account_provider: row.get(3)?,
-                folder_id: row.get(4)?,
-                folder_name: row.get(5)?,
-                uid: row.get::<_, i64>(6)? as u32,
-                subject: row.get(7)?,
-                from_addr: row.get(8)?,
-                to_addr: row.get(9)?,
-                date_utc: row.get(10)?,
-                snippet: row.get(11)?,
-                body_text: row.get(12)?,
-                body_html: row.get(13)?,
-                is_read: row.get::<_, i64>(14)? != 0,
-                has_attachments: row.get::<_, i64>(15)? != 0,
+                imap_host: row.get(4)?,
+                imap_port: row.get::<_, i64>(5)? as u16,
+                folder_id: row.get(6)?,
+                folder_name: row.get(7)?,
+                uid: row.get::<_, i64>(8)? as u32,
+                subject: row.get(9)?,
+                from_addr: row.get(10)?,
+                to_addr: row.get(11)?,
+                date_utc: row.get(12)?,
+                snippet: row.get(13)?,
+                body_text: row.get(14)?,
+                body_html: row.get(15)?,
+                is_read: row.get::<_, i64>(16)? != 0,
+                has_attachments: row.get::<_, i64>(17)? != 0,
             })
         },
     )
@@ -551,5 +586,12 @@ mod tests {
         let fts_hits = crate::db::fts::search_messages(&conn, "uniquebodytoken", 10).unwrap();
         assert_eq!(fts_hits.len(), 1);
         assert_eq!(fts_hits[0].id, msg_id);
+        assert!(fts_hits[0].snippet.contains("uniquebodytoken"));
+
+        let accounts = list_accounts(&conn).unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].email, "a@example.com");
+        assert_eq!(delete_account(&conn, acct).unwrap(), 1);
+        assert!(list_accounts(&conn).unwrap().is_empty());
     }
 }

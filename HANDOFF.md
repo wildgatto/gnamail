@@ -63,6 +63,13 @@
   - Tailwind CSS v4: replaced unused `autoprefixer`/`postcss` with `@tailwindcss/vite` in `package.json`, `package-lock.json`, and `vite.config.ts` (`plugins: [react(), tailwindcss()]`). Verified `npm ci && npm run build` passes with zero CSS warnings and `grid-cols` compiled into `dist/assets/*.css`.
   - App icon: regenerated `src-tauri/icons/icon-source.png` (1024x1024) with an anti-aliased, right-side-up envelope (top flap V pointing downward) and re-ran `cargo tauri icon`.
   - Pre-macOS & CachyOS polish: `commands::save_purelymail_credentials` now verifies `connect_and_login` *before* saving to keyring; `src/App.tsx` handles both `Delete` and `Backspace` for macOS keyboards; `packaging/arch/PKGBUILD` license updated to `GPL-3.0-or-later`.
+- Replaced hardcoded Purelymail branding with generic multi-account **IMAP** + **Gmail (OAuth2)** architecture:
+  - `src-tauri/src/mail/pimalaya_client.rs`: replaced `PurelymailCredentials` with `ImapCredentials { email, password, host, port }` and single-slot keyring with multi-account `gnamail.imap` keyring helpers (`save_imap_password`, `load_imap_password`, `delete_imap_password`).
+  - `src-tauri/src/db/schema.rs` & `queries.rs`: defaulted `accounts.provider` to `'imap'`, added `AccountRecord`, `list_accounts`, `delete_account`, and included `imap_host`/`imap_port` in `FullMessageRecord`.
+  - `src-tauri/src/db/fts.rs`: added `snippet` to `SearchResult`.
+  - `src-tauri/src/mail/sync_worker.rs`: `sync_once` iterates over all `provider == "imap"` accounts in SQLite.
+  - `src-tauri/src/commands.rs` & `lib.rs`: exposed `list_accounts`, `add_imap_account` (verifies login before saving to keyring), and `remove_account`; updated `get_message_body` for generic `"imap"` + `"gmail"`; removed legacy `check_purelymail_credentials`, `save_purelymail_credentials`, `list_folders`, and `list_envelopes`.
+  - `src/types/mail.ts`, `src/components/Sidebar/Sidebar.tsx`, `src/App.tsx`: added `"+ Add Account"` button and tabbed **Add Account** modal with **IMAP** presets (`Custom IMAP`, `Purelymail`, `Fastmail`, `iCloud Mail`) and **Gmail (OAuth2)**.
 - Local release bundles built with `NO_STRIP=true cargo tauri build --bundles rpm,appimage`:
   - `src-tauri/target/release/bundle/rpm/GnaMail-0.1.0-1.x86_64.rpm` (6.90 MiB)
   - `src-tauri/target/release/bundle/appimage/GnaMail_0.1.0_amd64.AppImage` (85.99 MiB)

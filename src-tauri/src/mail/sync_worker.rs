@@ -7,9 +7,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::db::queries;
 use crate::mail::auth_oauth::{self, GMAIL_IMAP_HOST, GMAIL_IMAP_PORT};
-use crate::mail::pimalaya_client::{
-    self, ImapSession, PURELYMAIL_IMAP_HOST, PURELYMAIL_IMAP_PORT,
-};
+use crate::mail::pimalaya_client::{self, ImapCredentials, ImapSession};
 
 pub const SYNC_INTERVAL_SECS: u64 = 60;
 pub const INITIAL_FOLDER_LIMIT: usize = 50;
@@ -96,37 +94,39 @@ async fn sync_session_folders(
     Ok(())
 }
 
-/// Sync Purelymail folders and envelopes into SQLite.
+/// Sync all configured generic IMAP accounts into SQLite.
 /// Checks UIDVALIDITY per folder and drops/re-syncs the folder if it changed.
 /// Emits a Tauri `mail:updated` event when new messages arrive.
 pub async fn sync_once(app: &AppHandle, db: &Arc<Mutex<Connection>>) -> Result<(), String> {
-    let creds = match pimalaya_client::load_purelymail_credentials() {
-        Ok(c) => c,
-        Err(_) => {
-            // Credentials not yet configured in GNOME Keyring; skip silently.
-            return Ok(());
-        }
-    };
-
-    let account_id = {
+    let imap_accounts = {
         let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-        queries::upsert_account(
-            &conn,
-            &creds.email,
-            "purelymail",
-            PURELYMAIL_IMAP_HOST,
-            PURELYMAIL_IMAP_PORT,
-        )
-        .map_err(|e| e.to_string())?
+        queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|a| a.provider == "imap")
+            .collect::<Vec<_>>()
     };
 
-    let mut session = pimalaya_client::connect_and_login(&creds)
-        .await
-        .map_err(|e| e.to_string())?;
+    for acct in imap_accounts {
+        let password = match pimalaya_client::load_imap_password(&acct.email) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let creds = ImapCredentials {
+            email: acct.email.clone(),
+            password,
+            host: acct.imap_host.clone(),
+            port: acct.imap_port,
+        };
+        let mut session = match pimalaya_client::connect_and_login(&creds).await {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = sync_session_folders(app, db, acct.id, &mut session).await;
+        let _ = session.logout().await;
+    }
 
-    let res = sync_session_folders(app, db, account_id, &mut session).await;
-    let _ = session.logout().await;
-    res
+    Ok(())
 }
 
 /// Ensure Gmail account is registered, authenticate via XOAUTH2, and sync folders/envelopes.

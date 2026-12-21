@@ -33,10 +33,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::list_folders,
-            commands::list_envelopes,
-            commands::check_purelymail_credentials,
-            commands::save_purelymail_credentials,
+            commands::list_accounts,
+            commands::add_imap_account,
+            commands::remove_account,
             commands::check_gmail_credentials,
             commands::start_gmail_oauth,
             commands::list_cached_folders,

@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { CachedMessage, FolderRecord, SearchResult } from "./types/mail";
+import type {
+  AccountRecord,
+  CachedMessage,
+  FolderRecord,
+  SearchResult,
+} from "./types/mail";
 import { Sidebar, type AppSection } from "./components/Sidebar/Sidebar";
 import {
   MessageList,
@@ -11,15 +16,25 @@ import { ReadingPane } from "./components/ReadingPane/ReadingPane";
 
 const PAGE_LIMIT = 50;
 
+const IMAP_PRESETS = [
+  { id: "custom", label: "Custom IMAP", host: "", port: 993 },
+  { id: "purelymail", label: "Purelymail", host: "imap.purelymail.com", port: 993 },
+  { id: "fastmail", label: "Fastmail", host: "imap.fastmail.com", port: 993 },
+  { id: "icloud", label: "iCloud Mail", host: "imap.mail.me.com", port: 993 },
+] as const;
+
 export function App() {
-  const [hasCreds, setHasCreds] = useState<boolean | null>(null);
-  const [hasGmailCreds, setHasGmailCreds] = useState<boolean | null>(null);
+  const [accounts, setAccounts] = useState<AccountRecord[]>([]);
   const [gmailConnecting, setGmailConnecting] = useState<boolean>(false);
-  const [showPmModal, setShowPmModal] = useState<boolean>(false);
-  const [pmEmail, setPmEmail] = useState<string>("");
-  const [pmPassword, setPmPassword] = useState<string>("");
-  const [pmSaving, setPmSaving] = useState<boolean>(false);
-  const [pmError, setPmError] = useState<string | null>(null);
+  const [showAddModal, setShowAddModal] = useState<boolean>(false);
+  const [addMode, setAddMode] = useState<"imap" | "gmail">("imap");
+  const [presetId, setPresetId] = useState<string>("custom");
+  const [imapEmail, setImapEmail] = useState<string>("");
+  const [imapPassword, setImapPassword] = useState<string>("");
+  const [imapHost, setImapHost] = useState<string>("");
+  const [imapPort, setImapPort] = useState<number>(993);
+  const [addSaving, setAddSaving] = useState<boolean>(false);
+  const [addError, setAddError] = useState<string | null>(null);
   const [folders, setFolders] = useState<FolderRecord[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<"UNIFIED_INBOX" | number>(
     "UNIFIED_INBOX"
@@ -34,6 +49,12 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const loadAccounts = useCallback(async () => {
+    const list = await invoke<AccountRecord[]>("list_accounts");
+    setAccounts(list);
+    return list;
+  }, []);
 
   const loadFolders = useCallback(async () => {
     const cached = await invoke<FolderRecord[]>("list_cached_folders");
@@ -100,67 +121,89 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  // Initial credentials check + load cached folders
+  // Initial accounts + cached folders load
   useEffect(() => {
     setLoading(true);
-    Promise.all([
-      invoke<boolean>("check_purelymail_credentials"),
-      invoke<boolean>("check_gmail_credentials"),
-    ])
-      .then(([pm, gm]) => {
-        setHasCreds(pm);
-        setHasGmailCreds(gm);
-      })
-      .catch((err) => setError(String(err)))
-      .then(() => loadFolders())
+    Promise.all([loadAccounts(), loadFolders()])
       .catch((err) => setError(String(err)))
       .finally(() => setLoading(false));
-  }, [loadFolders]);
+  }, [loadAccounts, loadFolders]);
 
-  const handleSavePurelymail = useCallback(
+  const handlePresetChange = (id: string) => {
+    setPresetId(id);
+    const preset = IMAP_PRESETS.find((p) => p.id === id);
+    if (preset && preset.id !== "custom") {
+      setImapHost(preset.host);
+      setImapPort(preset.port);
+    }
+  };
+
+  const handleAddImapAccount = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      if (!pmEmail.trim() || !pmPassword) {
-        setPmError("Email and app password are required.");
+      if (!imapEmail.trim() || !imapPassword || !imapHost.trim()) {
+        setAddError("Email, password, and IMAP host are required.");
         return;
       }
-      setPmSaving(true);
-      setPmError(null);
+      setAddSaving(true);
+      setAddError(null);
       try {
-        await invoke("save_purelymail_credentials", {
-          email: pmEmail.trim(),
-          appPassword: pmPassword,
+        const acct = await invoke<AccountRecord>("add_imap_account", {
+          email: imapEmail.trim(),
+          password: imapPassword,
+          imapHost: imapHost.trim(),
+          imapPort: Number(imapPort) || 993,
+          displayName: null,
         });
-        setHasCreds(true);
-        setShowPmModal(false);
-        setPmPassword("");
-        showToast(`Connected Purelymail: ${pmEmail.trim()}`);
+        setShowAddModal(false);
+        setImapPassword("");
+        showToast(`Connected ${acct.email}`);
+        await loadAccounts();
         const latest = await loadFolders();
         await loadMessagesForSelection(selectedFolder, latest, debouncedQuery);
       } catch (err) {
-        setPmError(String(err));
+        setAddError(String(err));
       } finally {
-        setPmSaving(false);
+        setAddSaving(false);
       }
     },
-    [pmEmail, pmPassword, selectedFolder, debouncedQuery, loadFolders, loadMessagesForSelection]
+    [
+      imapEmail,
+      imapPassword,
+      imapHost,
+      imapPort,
+      selectedFolder,
+      debouncedQuery,
+      loadAccounts,
+      loadFolders,
+      loadMessagesForSelection,
+    ]
   );
 
   const handleConnectGmail = useCallback(async () => {
     setGmailConnecting(true);
+    setAddError(null);
     setError(null);
     try {
       const email = await invoke<string>("start_gmail_oauth");
-      setHasGmailCreds(true);
+      setShowAddModal(false);
       showToast(`Connected Gmail: ${email}`);
+      await loadAccounts();
       const latest = await loadFolders();
       await loadMessagesForSelection(selectedFolder, latest, debouncedQuery);
     } catch (err) {
+      setAddError(String(err));
       setError(String(err));
     } finally {
       setGmailConnecting(false);
     }
-  }, [selectedFolder, debouncedQuery, loadFolders, loadMessagesForSelection]);
+  }, [
+    selectedFolder,
+    debouncedQuery,
+    loadAccounts,
+    loadFolders,
+    loadMessagesForSelection,
+  ]);
 
   // Reload messages whenever selectedFolder, folders, or debouncedQuery changes
   useEffect(() => {
@@ -234,21 +277,18 @@ export function App() {
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {hasCreds === false && !loading && (
+      {accounts.length === 0 && !loading && (
         <div className="flex items-center justify-between border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          <span>
-            No Purelymail credentials found in keyring (service{" "}
-            <code>gnamail.purelymail</code>).
-          </span>
+          <span>No email accounts configured yet.</span>
           <button
             type="button"
             onClick={() => {
-              setPmError(null);
-              setShowPmModal(true);
+              setAddError(null);
+              setShowAddModal(true);
             }}
             className="rounded bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-700"
           >
-            Connect Purelymail
+            Add Account
           </button>
         </div>
       )}
@@ -261,19 +301,16 @@ export function App() {
 
       <div className="grid min-h-0 flex-1 grid-cols-[220px_340px_1fr]">
         <Sidebar
+          accounts={accounts}
           folders={folders}
           selectedFolder={selectedFolder}
           onSelectFolder={setSelectedFolder}
           activeSection={activeSection}
           onSelectSection={setActiveSection}
-          purelymailConnected={hasCreds}
-          onOpenPurelymailModal={() => {
-            setPmError(null);
-            setShowPmModal(true);
+          onOpenAddAccount={() => {
+            setAddError(null);
+            setShowAddModal(true);
           }}
-          gmailConnected={hasGmailCreds}
-          gmailConnecting={gmailConnecting}
-          onConnectGmail={handleConnectGmail}
         />
 
         {activeSection === "mail" ? (
@@ -308,65 +345,160 @@ export function App() {
         )}
       </div>
 
-      {showPmModal && (
+      {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <form
-            onSubmit={handleSavePurelymail}
-            className="w-full max-w-sm rounded-lg border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900"
-          >
+          <div className="w-full max-w-sm rounded-lg border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Connect Purelymail
+              Add Account
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Credentials are stored securely in your OS keyring (
-              <code>gnamail.purelymail</code>).
-            </p>
-            {pmError && (
-              <div className="mt-3 rounded border border-red-300 bg-red-50 px-2.5 py-1.5 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200">
-                {pmError}
-              </div>
-            )}
-            <label className="mt-3 block text-xs font-medium text-slate-700 dark:text-slate-300">
-              Email
-              <input
-                type="email"
-                required
-                autoFocus
-                value={pmEmail}
-                onChange={(e) => setPmEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </label>
-            <label className="mt-3 block text-xs font-medium text-slate-700 dark:text-slate-300">
-              App Password
-              <input
-                type="password"
-                required
-                value={pmPassword}
-                onChange={(e) => setPmPassword(e.target.value)}
-                placeholder="••••••••••••••••"
-                className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </label>
-            <div className="mt-4 flex justify-end gap-2">
+
+            <div className="mt-3 flex rounded border border-slate-200 p-0.5 text-xs dark:border-slate-700">
               <button
                 type="button"
-                disabled={pmSaving}
-                onClick={() => setShowPmModal(false)}
-                className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                onClick={() => {
+                  setAddMode("imap");
+                  setAddError(null);
+                }}
+                className={`flex-1 rounded py-1 font-medium ${
+                  addMode === "imap"
+                    ? "bg-blue-600 text-white"
+                    : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                }`}
               >
-                Cancel
+                IMAP
               </button>
               <button
-                type="submit"
-                disabled={pmSaving}
-                className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                type="button"
+                onClick={() => {
+                  setAddMode("gmail");
+                  setAddError(null);
+                }}
+                className={`flex-1 rounded py-1 font-medium ${
+                  addMode === "gmail"
+                    ? "bg-blue-600 text-white"
+                    : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                }`}
               >
-                {pmSaving ? "Connecting..." : "Save & Sync"}
+                Gmail (OAuth2)
               </button>
             </div>
-          </form>
+
+            {addError && (
+              <div className="mt-3 rounded border border-red-300 bg-red-50 px-2.5 py-1.5 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200">
+                {addError}
+              </div>
+            )}
+
+            {addMode === "imap" ? (
+              <form onSubmit={handleAddImapAccount} className="mt-3 space-y-2.5">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Provider Preset
+                  <select
+                    value={presetId}
+                    onChange={(e) => handlePresetChange(e.target.value)}
+                    className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    {IMAP_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="grid grid-cols-[1fr_84px] gap-2">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    IMAP Host
+                    <input
+                      type="text"
+                      required
+                      value={imapHost}
+                      onChange={(e) => setImapHost(e.target.value)}
+                      placeholder="imap.example.com"
+                      className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Port
+                    <input
+                      type="number"
+                      required
+                      value={imapPort}
+                      onChange={(e) => setImapPort(Number(e.target.value))}
+                      className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </label>
+                </div>
+
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Email
+                  <input
+                    type="email"
+                    required
+                    value={imapEmail}
+                    onChange={(e) => setImapEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </label>
+
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Password / App Password
+                  <input
+                    type="password"
+                    required
+                    value={imapPassword}
+                    onChange={(e) => setImapPassword(e.target.value)}
+                    placeholder="••••••••••••••••"
+                    className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </label>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={addSaving}
+                    onClick={() => setShowAddModal(false)}
+                    className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={addSaving}
+                    className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {addSaving ? "Verifying..." : "Verify & Add"}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="mt-3 space-y-3 text-xs text-slate-600 dark:text-slate-300">
+                <p>
+                  Sign in with Google via OAuth2 + PKCE. Tokens are stored securely
+                  in your OS keyring (<code>gnamail.gmail</code>).
+                </p>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={gmailConnecting}
+                    onClick={() => setShowAddModal(false)}
+                    className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={gmailConnecting}
+                    onClick={handleConnectGmail}
+                    className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {gmailConnecting ? "Waiting for browser..." : "Connect with Google"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

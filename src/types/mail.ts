@@ -1,3 +1,12 @@
+export interface AccountRecord {
+  id: number;
+  email: string;
+  provider: string;
+  display_name: string;
+  imap_host: string;
+  imap_port: number;
+}
+
 export interface FolderInfo {
   name: string;
   role: string;
@@ -47,6 +56,7 @@ export interface SearchResult {
   subject: string;
   from_addr: string;
   date_utc: string;
+  snippet: string;
   is_read: boolean;
   rank: number;
 }

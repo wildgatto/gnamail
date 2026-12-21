@@ -12,11 +12,7 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-pub const KEYRING_SERVICE: &str = "gnamail.purelymail";
-pub const KEYRING_USER_EMAIL: &str = "email";
-pub const KEYRING_USER_PASSWORD: &str = "app_password";
-pub const PURELYMAIL_IMAP_HOST: &str = "imap.purelymail.com";
-pub const PURELYMAIL_IMAP_PORT: u16 = 993;
+pub const IMAP_KEYRING_SERVICE: &str = "gnamail.imap";
 
 #[derive(Debug, Error)]
 pub enum MailError {
@@ -27,16 +23,20 @@ pub enum MailError {
 }
 
 #[derive(Clone)]
-pub struct PurelymailCredentials {
+pub struct ImapCredentials {
     pub email: String,
-    pub app_password: String,
+    pub password: String,
+    pub host: String,
+    pub port: u16,
 }
 
-impl fmt::Debug for PurelymailCredentials {
+impl fmt::Debug for ImapCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PurelymailCredentials")
+        f.debug_struct("ImapCredentials")
             .field("email", &self.email)
-            .field("app_password", &"<redacted>")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("password", &"<redacted>")
             .finish()
     }
 }
@@ -79,31 +79,30 @@ pub struct ParsedMessageBody {
 
 pub type ImapSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>;
 
-pub fn has_purelymail_credentials() -> Result<bool, MailError> {
-    let email_entry = Entry::new(KEYRING_SERVICE, KEYRING_USER_EMAIL)?;
-    let pass_entry = Entry::new(KEYRING_SERVICE, KEYRING_USER_PASSWORD)?;
-    Ok(email_entry.get_password().is_ok() && pass_entry.get_password().is_ok())
+fn normalize_email_key(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
 }
 
-pub fn save_purelymail_credentials(email: &str, app_password: &str) -> Result<(), MailError> {
-    let trimmed_email = email.trim();
-    if trimmed_email.is_empty() || app_password.is_empty() {
-        return Err(MailError::Imap(
-            "Email and app password are required.".to_string(),
-        ));
+pub fn save_imap_password(email: &str, password: &str) -> Result<(), MailError> {
+    let key = normalize_email_key(email);
+    if key.is_empty() || password.is_empty() {
+        return Err(MailError::Imap("Email and password are required.".to_string()));
     }
-    Entry::new(KEYRING_SERVICE, KEYRING_USER_EMAIL)?.set_password(trimmed_email)?;
-    Entry::new(KEYRING_SERVICE, KEYRING_USER_PASSWORD)?.set_password(app_password)?;
+    Entry::new(IMAP_KEYRING_SERVICE, &key)?.set_password(password)?;
     Ok(())
 }
 
-pub fn load_purelymail_credentials() -> Result<PurelymailCredentials, MailError> {
-    let email = Entry::new(KEYRING_SERVICE, KEYRING_USER_EMAIL)?.get_password()?;
-    let app_password = Entry::new(KEYRING_SERVICE, KEYRING_USER_PASSWORD)?.get_password()?;
-    Ok(PurelymailCredentials {
-        email,
-        app_password,
-    })
+pub fn load_imap_password(email: &str) -> Result<String, MailError> {
+    let key = normalize_email_key(email);
+    Ok(Entry::new(IMAP_KEYRING_SERVICE, &key)?.get_password()?)
+}
+
+pub fn delete_imap_password(email: &str) -> Result<(), MailError> {
+    let key = normalize_email_key(email);
+    match Entry::new(IMAP_KEYRING_SERVICE, &key)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(MailError::Keyring(e)),
+    }
 }
 
 struct XOAuth2Authenticator(String);
@@ -142,13 +141,11 @@ async fn connect_tls(host: &str, port: u16) -> Result<tokio_rustls::client::TlsS
         .map_err(|e| MailError::Imap(format!("TLS handshake failed: {}", e)))
 }
 
-pub async fn connect_and_login(
-    creds: &PurelymailCredentials,
-) -> Result<ImapSession, MailError> {
-    let tls_stream = connect_tls(PURELYMAIL_IMAP_HOST, PURELYMAIL_IMAP_PORT).await?;
+pub async fn connect_and_login(creds: &ImapCredentials) -> Result<ImapSession, MailError> {
+    let tls_stream = connect_tls(&creds.host, creds.port).await?;
     let client = async_imap::Client::new(tls_stream);
     let session = client
-        .login(&creds.email, &creds.app_password)
+        .login(&creds.email, &creds.password)
         .await
         .map_err(|(e, _)| MailError::Imap(format!("IMAP login failed: {}", e)))?;
 
@@ -211,7 +208,7 @@ pub async fn fetch_folders_on_session(session: &mut ImapSession) -> Result<Vec<F
     Ok(folders)
 }
 
-pub async fn fetch_folders(creds: &PurelymailCredentials) -> Result<Vec<FolderInfo>, MailError> {
+pub async fn fetch_folders(creds: &ImapCredentials) -> Result<Vec<FolderInfo>, MailError> {
     let mut session = connect_and_login(creds).await?;
     let res = fetch_folders_on_session(&mut session).await;
     let _ = session.logout().await;
@@ -219,7 +216,7 @@ pub async fn fetch_folders(creds: &PurelymailCredentials) -> Result<Vec<FolderIn
 }
 
 pub async fn fetch_envelopes(
-    creds: &PurelymailCredentials,
+    creds: &ImapCredentials,
     folder: &str,
     limit: usize,
 ) -> Result<Vec<EnvelopeSummary>, MailError> {
@@ -228,7 +225,7 @@ pub async fn fetch_envelopes(
 }
 
 pub async fn fetch_envelopes_with_uidvalidity(
-    creds: &PurelymailCredentials,
+    creds: &ImapCredentials,
     folder: &str,
     limit: usize,
 ) -> Result<(Option<u32>, Vec<EnvelopeSummary>), MailError> {
@@ -432,7 +429,7 @@ pub async fn fetch_message_body_on_session(
 }
 
 pub async fn fetch_message_body(
-    creds: &PurelymailCredentials,
+    creds: &ImapCredentials,
     folder: &str,
     uid: u32,
 ) -> Result<ParsedMessageBody, MailError> {

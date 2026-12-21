@@ -5,9 +5,9 @@ Native Linux (Fedora Workstation / GNOME) 3-pane email and calendar client built
 ## Goals & Architecture
 - **Offline-first:** Local SQLite database (WAL mode) with FTS5 full-text search and a `sync_queue` table for optimistic two-way actions.
 - **Security-first:** HTML sanitized at the Rust boundary (`ammonia`) before rendering in a sandboxed iframe. Secrets and OAuth tokens are stored exclusively in GNOME Keyring via the FreeDesktop Secret Service API (`keyring`).
-- **MVP Accounts:**
-  - **Purelymail:** IMAP/SMTP (App Password) + CalDAV/CardDAV
-  - **Gmail:** XOAUTH2 (loopback redirect + PKCE) + Google Calendar
+- **Supported Accounts:**
+  - **Generic IMAP:** Any IMAP server over TLS (presets for Purelymail, Fastmail, iCloud Mail, or Custom IMAP)
+  - **Gmail:** OAuth2 + XOAUTH2 (loopback redirect + PKCE)
 
 ## Project Layout
 ```
@@ -35,10 +35,8 @@ npm run build        # TypeScript check + Vite production build
 cargo tauri dev      # Launch desktop app in dev mode
 ```
 
-### Purelymail Credentials (Day 1 Spike)
-Store credentials in GNOME Keyring under service `gnamail.purelymail`:
-- username `email` → your Purelymail address
-- username `app_password` → your Purelymail app password
+### Adding Accounts
+Click **+ Add Account** in the sidebar to add any IMAP account (passwords are verified via IMAP login before saving to the OS keyring under `gnamail.imap`) or connect Gmail via OAuth2 + PKCE (`gnamail.gmail`).
 
 Never place plaintext credentials in code, config files, or logs.
 

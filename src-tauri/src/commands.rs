@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 use crate::db::fts::{self, SearchResult};
-use crate::db::queries::{self, AttachmentRecord, CachedMessage, FolderRecord};
+use crate::db::queries::{self, AccountRecord, AttachmentRecord, CachedMessage, FolderRecord};
 use crate::mail::auth_oauth;
-use crate::mail::pimalaya_client::{self, EnvelopeSummary, FolderInfo};
+use crate::mail::pimalaya_client::{self, ImapCredentials};
 use crate::mail::sanitizer;
 use crate::mail::sync_worker;
 
@@ -45,34 +45,77 @@ fn open_external_url(url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn check_purelymail_credentials() -> Result<bool, String> {
-    pimalaya_client::has_purelymail_credentials().map_err(|e| e.to_string())
+pub fn list_accounts(state: State<'_, DbState>) -> Result<Vec<AccountRecord>, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::list_accounts(&conn).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn save_purelymail_credentials(
+pub async fn add_imap_account(
     app: AppHandle,
     state: State<'_, DbState>,
     email: String,
-    app_password: String,
-) -> Result<(), String> {
+    password: String,
+    imap_host: String,
+    imap_port: u16,
+    display_name: Option<String>,
+) -> Result<AccountRecord, String> {
     let trimmed_email = email.trim().to_string();
-    if trimmed_email.is_empty() || app_password.is_empty() {
-        return Err("Email and app password are required.".to_string());
+    let trimmed_host = imap_host.trim().to_string();
+    if trimmed_email.is_empty() || password.is_empty() || trimmed_host.is_empty() {
+        return Err("Email, password, and IMAP host are required.".to_string());
     }
-    let test_creds = pimalaya_client::PurelymailCredentials {
+
+    let test_creds = ImapCredentials {
         email: trimmed_email.clone(),
-        app_password: app_password.clone(),
+        password: password.clone(),
+        host: trimmed_host.clone(),
+        port: imap_port,
     };
     let mut session = pimalaya_client::connect_and_login(&test_creds)
         .await
         .map_err(|e| format!("Login verification failed: {}", e))?;
     let _ = session.logout().await;
 
-    pimalaya_client::save_purelymail_credentials(&trimmed_email, &app_password)
-        .map_err(|e| e.to_string())?;
+    pimalaya_client::save_imap_password(&trimmed_email, &password).map_err(|e| e.to_string())?;
+
+    let account = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let id = queries::upsert_account(&conn, &trimmed_email, "imap", &trimmed_host, imap_port)
+            .map_err(|e| e.to_string())?;
+        AccountRecord {
+            id,
+            email: trimmed_email,
+            provider: "imap".to_string(),
+            display_name: display_name.unwrap_or_default(),
+            imap_host: trimmed_host,
+            imap_port,
+        }
+    };
+
     let db = Arc::clone(&state.0);
-    sync_worker::sync_once(&app, &db).await
+    let _ = sync_worker::sync_once(&app, &db).await;
+
+    Ok(account)
+}
+
+#[tauri::command]
+pub fn remove_account(state: State<'_, DbState>, account_id: i64) -> Result<(), String> {
+    let account = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let found = queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == account_id);
+        queries::delete_account(&conn, account_id).map_err(|e| e.to_string())?;
+        found
+    };
+    if let Some(acct) = account {
+        if acct.provider == "imap" {
+            let _ = pimalaya_client::delete_imap_password(&acct.email);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -114,27 +157,6 @@ pub async fn start_gmail_oauth(app: AppHandle, state: State<'_, DbState>) -> Res
     let _ = sync_worker::sync_gmail_once(&app, &db).await;
 
     Ok(email)
-}
-
-#[tauri::command]
-pub async fn list_folders() -> Result<Vec<FolderInfo>, String> {
-    let creds = pimalaya_client::load_purelymail_credentials().map_err(|e| e.to_string())?;
-    pimalaya_client::fetch_folders(&creds)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn list_envelopes(
-    folder: Option<String>,
-    limit: Option<usize>,
-) -> Result<Vec<EnvelopeSummary>, String> {
-    let creds = pimalaya_client::load_purelymail_credentials().map_err(|e| e.to_string())?;
-    let target_folder = folder.unwrap_or_else(|| "INBOX".to_string());
-    let target_limit = limit.unwrap_or(50);
-    pimalaya_client::fetch_envelopes(&creds, &target_folder, target_limit)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -203,9 +225,15 @@ pub async fn get_message_body(
 
     if needs_fetch {
         let mut session = match record.account_provider.as_str() {
-            "purelymail" => {
-                let creds =
-                    pimalaya_client::load_purelymail_credentials().map_err(|e| e.to_string())?;
+            "imap" => {
+                let password = pimalaya_client::load_imap_password(&record.account_email)
+                    .map_err(|e| e.to_string())?;
+                let creds = ImapCredentials {
+                    email: record.account_email.clone(),
+                    password,
+                    host: record.imap_host.clone(),
+                    port: record.imap_port,
+                };
                 pimalaya_client::connect_and_login(&creds)
                     .await
                     .map_err(|e| e.to_string())?

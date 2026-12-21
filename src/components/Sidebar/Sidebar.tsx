@@ -1,31 +1,25 @@
-import type { FolderRecord } from "../../types/mail";
+import type { AccountRecord, FolderRecord } from "../../types/mail";
 
 export type AppSection = "mail" | "calendar" | "contacts";
 
 interface SidebarProps {
+  accounts: AccountRecord[];
   folders: FolderRecord[];
   selectedFolder: "UNIFIED_INBOX" | number;
   onSelectFolder: (folder: "UNIFIED_INBOX" | number) => void;
   activeSection: AppSection;
   onSelectSection: (section: AppSection) => void;
-  purelymailConnected: boolean | null;
-  onOpenPurelymailModal: () => void;
-  gmailConnected: boolean | null;
-  gmailConnecting: boolean;
-  onConnectGmail: () => void;
+  onOpenAddAccount: () => void;
 }
 
 export function Sidebar({
+  accounts,
   folders,
   selectedFolder,
   onSelectFolder,
   activeSection,
   onSelectSection,
-  purelymailConnected,
-  onOpenPurelymailModal,
-  gmailConnected,
-  gmailConnecting,
-  onConnectGmail,
+  onOpenAddAccount,
 }: SidebarProps) {
   const totalUnread = folders.reduce((sum, f) => sum + f.unread_count, 0);
 
@@ -36,54 +30,39 @@ export function Sidebar({
   return (
     <aside className="flex h-full flex-col border-r border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
       <div className="border-b border-slate-200 px-3 py-3 dark:border-slate-800">
-        <h1 className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-          GnáMail
-        </h1>
-        <div className="mt-1.5 space-y-1 text-[11px]">
-          <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <span
-                className={`inline-block h-1.5 w-1.5 rounded-full ${
-                  purelymailConnected ? "bg-emerald-500" : "bg-amber-400"
-                }`}
-              />
-              Purelymail
-            </span>
-            {purelymailConnected ? (
-              <span>Connected</span>
-            ) : (
-              <button
-                type="button"
-                onClick={onOpenPurelymailModal}
-                className="font-medium text-blue-600 hover:underline dark:text-blue-400"
-              >
-                Connect Purelymail
-              </button>
-            )}
-          </div>
-          <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <span
-                className={`inline-block h-1.5 w-1.5 rounded-full ${
-                  gmailConnected ? "bg-emerald-500" : "bg-slate-400"
-                }`}
-              />
-              Gmail
-            </span>
-            {gmailConnected ? (
-              <span>Connected</span>
-            ) : (
-              <button
-                type="button"
-                disabled={gmailConnecting}
-                onClick={onConnectGmail}
-                className="font-medium text-blue-600 hover:underline disabled:opacity-50 dark:text-blue-400"
-              >
-                {gmailConnecting ? "Connecting..." : "Connect Gmail"}
-              </button>
-            )}
-          </div>
+        <div className="flex items-center justify-between">
+          <h1 className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            GnáMail
+          </h1>
+          <button
+            type="button"
+            onClick={onOpenAddAccount}
+            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            + Add Account
+          </button>
         </div>
+
+        {accounts.length > 0 && (
+          <div className="mt-2 space-y-1 text-[11px]">
+            {accounts.map((acct) => (
+              <div
+                key={acct.id}
+                className="flex items-center justify-between gap-1.5 text-slate-600 dark:text-slate-400"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                  <span className="truncate" title={acct.email}>
+                    {acct.email}
+                  </span>
+                </span>
+                <span className="shrink-0 rounded bg-slate-200 px-1 py-0.5 text-[9px] font-medium uppercase tracking-wide text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {acct.provider}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <nav className="flex-1 overflow-y-auto px-2 py-2 text-sm">

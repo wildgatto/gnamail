@@ -12,7 +12,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS accounts (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             email         TEXT NOT NULL UNIQUE,
-            provider      TEXT NOT NULL DEFAULT 'purelymail',
+            provider      TEXT NOT NULL DEFAULT 'imap',
             display_name  TEXT NOT NULL DEFAULT '',
             imap_host     TEXT NOT NULL,
             imap_port     INTEGER NOT NULL DEFAULT 993,
