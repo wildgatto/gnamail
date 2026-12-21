@@ -1,0 +1,22 @@
+[package]
+name = "gnamail"
+version = "0.1.0"
+description = "Native Linux 3-pane email and calendar client"
+edition = "2021"
+
+[lib]
+name = "gnamail_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+keyring = { version = "3", features = ["sync-secret-service", "vendored"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+mail-parser = "0.9"
+thiserror = "2"
