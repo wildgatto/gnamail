@@ -1,7 +1,9 @@
 import {
   useEffect,
+  useRef,
   useState,
   type ChangeEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
@@ -55,6 +57,20 @@ function applyAutocomplete(raw: string, selectedEmail: string): string {
   return `${joined}, `;
 }
 
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function plainTextToHtml(text: string): string {
+  const escaped = text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return escaped.replace(/\n/g, "<br>");
+}
+
 type RecipientField = "to" | "cc" | "bcc";
 
 export function Composer({
@@ -72,9 +88,64 @@ export function Composer({
   );
   const [subject, setSubject] = useState(initialDraft.subject);
   const [bodyText, setBodyText] = useState(initialDraft.bodyText);
+  const [editorMode, setEditorMode] = useState<"rich" | "plain">("rich");
+  const [isDragOver, setIsDragOver] = useState(false);
+  const editorRef = useRef<HTMLDivElement>(null);
   const [attachments, setAttachments] = useState<OutgoingAttachmentPayload[]>(
     []
   );
+
+  useEffect(() => {
+    if (editorMode === "rich" && editorRef.current) {
+      editorRef.current.innerHTML = plainTextToHtml(bodyText);
+    }
+    // Only re-seed innerHTML when toggling into rich mode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorMode]);
+
+  const execFormat = (command: string, value?: string) => {
+    if (editorMode !== "rich") return;
+    editorRef.current?.focus();
+    document.execCommand(command, false, value);
+    if (editorRef.current) {
+      setBodyText(editorRef.current.innerText);
+    }
+  };
+
+  const handleInsertLink = () => {
+    const url = window.prompt("Enter URL (https://...)");
+    if (!url || !url.trim()) return;
+    execFormat("createLink", url.trim());
+  };
+
+  const handleToggleMode = (nextMode: "rich" | "plain") => {
+    if (nextMode === editorMode) return;
+    if (editorMode === "rich" && editorRef.current) {
+      setBodyText(editorRef.current.innerText);
+    }
+    setEditorMode(nextMode);
+  };
+
+  const loadFiles = async (files: FileList | File[]) => {
+    const loaded: OutgoingAttachmentPayload[] = [];
+    for (const file of Array.from(files)) {
+      const buf = await file.arrayBuffer();
+      loaded.push({
+        filename: file.name,
+        mime_type: file.type || "application/octet-stream",
+        bytes: Array.from(new Uint8Array(buf)),
+      });
+    }
+    setAttachments((prev) => [...prev, ...loaded]);
+  };
+
+  const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      await loadFiles(e.dataTransfer.files);
+    }
+  };
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeField, setActiveField] = useState<RecipientField | null>(null);
@@ -175,16 +246,7 @@ export function Composer({
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    const loaded: OutgoingAttachmentPayload[] = [];
-    for (const file of Array.from(files)) {
-      const buf = await file.arrayBuffer();
-      loaded.push({
-        filename: file.name,
-        mime_type: file.type || "application/octet-stream",
-        bytes: Array.from(new Uint8Array(buf)),
-      });
-    }
-    setAttachments((prev) => [...prev, ...loaded]);
+    await loadFiles(files);
     e.target.value = "";
   };
 
@@ -192,8 +254,7 @@ export function Composer({
     setAttachments((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitDraft = async () => {
     setError(null);
 
     const toList = splitAddresses(to);
@@ -204,6 +265,15 @@ export function Composer({
       return;
     }
 
+    const finalPlainText =
+      editorMode === "rich" && editorRef.current
+        ? editorRef.current.innerText
+        : bodyText;
+    const finalHtml =
+      editorMode === "rich" && editorRef.current
+        ? editorRef.current.innerHTML
+        : null;
+
     setSending(true);
     try {
       await invoke("send_message", {
@@ -212,7 +282,8 @@ export function Composer({
         cc: ccList,
         bcc: bccList,
         subject,
-        bodyText,
+        bodyText: finalPlainText,
+        bodyHtml: finalHtml,
         inReplyTo: initialDraft.inReplyTo ?? null,
         references: initialDraft.references ?? null,
         attachments,
@@ -222,6 +293,34 @@ export function Composer({
       setError(String(err));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitDraft();
+  };
+
+  const handleEditorKeyDown = (
+    e: KeyboardEvent<HTMLDivElement | HTMLTextAreaElement>
+  ) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void submitDraft();
+      return;
+    }
+    if (editorMode !== "rich") return;
+    const k = e.key.toLowerCase();
+    if (k === "b") {
+      e.preventDefault();
+      execFormat("bold");
+    } else if (k === "i") {
+      e.preventDefault();
+      execFormat("italic");
+    } else if (k === "u") {
+      e.preventDefault();
+      execFormat("underline");
     }
   };
 
@@ -346,14 +445,173 @@ export function Composer({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4">
-            <textarea
-              value={bodyText}
-              onChange={(e) => setBodyText(e.target.value)}
-              rows={12}
-              placeholder="Write your message..."
-              className="h-full min-h-[200px] w-full resize-none rounded border border-slate-200 bg-white p-2.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex flex-wrap items-center gap-0.5">
+              {editorMode === "rich" && (
+                <>
+                  <button
+                    type="button"
+                    title="Bold (Ctrl+B)"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("bold"); }}
+                    className="rounded px-2 py-0.5 font-bold hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    B
+                  </button>
+                  <button
+                    type="button"
+                    title="Italic (Ctrl+I)"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("italic"); }}
+                    className="rounded px-2 py-0.5 italic hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    I
+                  </button>
+                  <button
+                    type="button"
+                    title="Underline (Ctrl+U)"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("underline"); }}
+                    className="rounded px-2 py-0.5 underline hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    U
+                  </button>
+                  <button
+                    type="button"
+                    title="Strikethrough"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("strikeThrough"); }}
+                    className="rounded px-2 py-0.5 line-through hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    S
+                  </button>
+                  <span className="mx-1 h-4 w-px bg-slate-300 dark:bg-slate-700" />
+                  <button
+                    type="button"
+                    title="Heading"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("formatBlock", "H3"); }}
+                    className="rounded px-1.5 py-0.5 text-[11px] font-semibold hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    H
+                  </button>
+                  <button
+                    type="button"
+                    title="Normal text"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("formatBlock", "P"); }}
+                    className="rounded px-1.5 py-0.5 text-[11px] hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    P
+                  </button>
+                  <button
+                    type="button"
+                    title="Bulleted list"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("insertUnorderedList"); }}
+                    className="rounded px-1.5 py-0.5 text-[11px] hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    • List
+                  </button>
+                  <button
+                    type="button"
+                    title="Numbered list"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("insertOrderedList"); }}
+                    className="rounded px-1.5 py-0.5 text-[11px] hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    1. List
+                  </button>
+                  <button
+                    type="button"
+                    title="Blockquote"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("formatBlock", "BLOCKQUOTE"); }}
+                    className="rounded px-1.5 py-0.5 text-[11px] hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    “”
+                  </button>
+                  <button
+                    type="button"
+                    title="Insert link"
+                    onMouseDown={(e) => { e.preventDefault(); handleInsertLink(); }}
+                    className="rounded px-1.5 py-0.5 text-[11px] text-blue-600 hover:bg-slate-200 dark:text-blue-400 dark:hover:bg-slate-800"
+                  >
+                    Link
+                  </button>
+                  <button
+                    type="button"
+                    title="Code block"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("formatBlock", "PRE"); }}
+                    className="rounded px-1.5 py-0.5 font-mono text-[11px] hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    &lt;/&gt;
+                  </button>
+                  <button
+                    type="button"
+                    title="Clear formatting"
+                    onMouseDown={(e) => { e.preventDefault(); execFormat("removeFormat"); }}
+                    className="rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+            </div>
+            <div className="flex rounded border border-slate-300 p-0.5 text-[11px] dark:border-slate-700">
+              <button
+                type="button"
+                onClick={() => handleToggleMode("rich")}
+                className={`rounded px-2 py-0.5 font-medium ${
+                  editorMode === "rich"
+                    ? "bg-blue-600 text-white"
+                    : "text-slate-600 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
+                }`}
+              >
+                Rich Text
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleMode("plain")}
+                className={`rounded px-2 py-0.5 font-medium ${
+                  editorMode === "plain"
+                    ? "bg-blue-600 text-white"
+                    : "text-slate-600 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
+                }`}
+              >
+                Plain Text
+              </button>
+            </div>
+          </div>
+
+          <div
+            className={`relative flex-1 overflow-y-auto p-4 ${
+              isDragOver ? "bg-blue-50/70 dark:bg-blue-950/30" : ""
+            }`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragOver(true);
+            }}
+            onDragLeave={() => setIsDragOver(false)}
+            onDrop={handleDrop}
+          >
+            {editorMode === "rich" ? (
+              <div
+                ref={editorRef}
+                contentEditable
+                suppressContentEditableWarning
+                onInput={() => {
+                  if (editorRef.current) setBodyText(editorRef.current.innerText);
+                }}
+                onKeyDown={handleEditorKeyDown}
+                className="h-full min-h-[220px] w-full overflow-y-auto rounded border border-slate-200 bg-white p-2.5 text-sm leading-relaxed text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 [&_blockquote]:border-l-2 [&_blockquote]:border-slate-300 [&_blockquote]:pl-3 [&_blockquote]:italic [&_h3]:text-base [&_h3]:font-semibold [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:rounded [&_pre]:bg-slate-100 [&_pre]:p-2 [&_pre]:font-mono [&_pre]:text-xs [&_ul]:list-disc [&_ul]:pl-5 dark:[&_pre]:bg-slate-900"
+              />
+            ) : (
+              <textarea
+                value={bodyText}
+                onChange={(e) => setBodyText(e.target.value)}
+                onKeyDown={handleEditorKeyDown}
+                rows={12}
+                placeholder="Write your message..."
+                className="h-full min-h-[220px] w-full resize-none rounded border border-slate-200 bg-white p-2.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            )}
+            {isDragOver && (
+              <div className="pointer-events-none absolute inset-4 flex items-center justify-center rounded border-2 border-dashed border-blue-500 bg-blue-50/80 text-xs font-semibold text-blue-700 dark:bg-blue-950/70 dark:text-blue-200">
+                Drop files to attach
+              </div>
+            )}
           </div>
 
           {attachments.length > 0 && (
@@ -364,6 +622,9 @@ export function Composer({
                   className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 >
                   <span className="max-w-[180px] truncate">{att.filename}</span>
+                  <span className="text-slate-400">
+                    ({formatFileSize(att.bytes.length)})
+                  </span>
                   <button
                     type="button"
                     onClick={() => handleRemoveAttachment(idx)}

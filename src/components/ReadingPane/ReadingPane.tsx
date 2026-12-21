@@ -11,6 +11,9 @@ interface ReadingPaneProps {
   onArchive: () => void;
   onToggleUnread: () => void;
   onDelete: () => void;
+  isTrash?: boolean;
+  alwaysLoadRemoteImages?: boolean;
+  onAlwaysLoadRemoteImages?: () => void;
   onToast?: (msg: string) => void;
 }
 
@@ -36,6 +39,9 @@ export function ReadingPane({
   onArchive,
   onToggleUnread,
   onDelete,
+  isTrash = false,
+  alwaysLoadRemoteImages = false,
+  onAlwaysLoadRemoteImages,
   onToast,
 }: ReadingPaneProps) {
   const [allowedForMessageId, setAllowedForMessageId] = useState<number | null>(
@@ -43,7 +49,8 @@ export function ReadingPane({
   );
   const [downloadingIndex, setDownloadingIndex] = useState<number | null>(null);
   const allowRemoteImages =
-    message !== null && allowedForMessageId === message.id;
+    message !== null &&
+    (alwaysLoadRemoteImages || allowedForMessageId === message.id);
   const [body, setBody] = useState<MessageBodyResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -166,7 +173,7 @@ export function ReadingPane({
               onClick={onDelete}
               className="rounded border border-red-200 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950"
             >
-              Delete
+              {isTrash ? "Delete Forever" : "Delete"}
             </button>
           </div>
         </div>
@@ -180,15 +187,26 @@ export function ReadingPane({
       </header>
 
       {body?.blocked_remote_images && !allowRemoteImages && (
-        <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-6 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+        <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-6 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
           <span>Remote images are blocked to protect your privacy.</span>
-          <button
-            type="button"
-            onClick={() => setAllowedForMessageId(message.id)}
-            className="font-semibold underline hover:no-underline"
-          >
-            Load remote images
-          </button>
+          <div className="flex shrink-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setAllowedForMessageId(message.id)}
+              className="font-semibold underline hover:no-underline"
+            >
+              Load remote images
+            </button>
+            {onAlwaysLoadRemoteImages && (
+              <button
+                type="button"
+                onClick={onAlwaysLoadRemoteImages}
+                className="font-semibold underline hover:no-underline"
+              >
+                Always allow
+              </button>
+            )}
+          </div>
         </div>
       )}
 

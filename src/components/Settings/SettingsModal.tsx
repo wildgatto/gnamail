@@ -8,6 +8,8 @@ interface SettingsModalProps {
   accounts: AccountRecord[];
   theme: ThemeMode;
   onChangeTheme: (theme: ThemeMode) => void;
+  alwaysLoadRemoteImages: boolean;
+  onChangeAlwaysLoadRemoteImages: (value: boolean) => void;
   onClose: () => void;
   onAccountsChanged: () => Promise<void>;
   onToast: (msg: string) => void;
@@ -197,6 +199,8 @@ export function SettingsModal({
   accounts,
   theme,
   onChangeTheme,
+  alwaysLoadRemoteImages,
+  onChangeAlwaysLoadRemoteImages,
   onClose,
   onAccountsChanged,
   onToast,
@@ -238,6 +242,28 @@ export function SettingsModal({
                 </button>
               ))}
             </div>
+          </section>
+
+          <section>
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Privacy
+            </h3>
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-700">
+              <div>
+                <div className="font-medium text-slate-900 dark:text-slate-100">
+                  Always load remote images
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Automatically display external images in emails without showing the blocked-images banner.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={alwaysLoadRemoteImages}
+                onChange={(e) => onChangeAlwaysLoadRemoteImages(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+            </label>
           </section>
 
           <section>

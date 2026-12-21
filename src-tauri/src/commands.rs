@@ -153,6 +153,20 @@ pub fn check_gmail_credentials() -> bool {
 }
 
 #[tauri::command]
+pub fn has_gmail_oauth_config() -> bool {
+    auth_oauth::load_client_id().is_ok()
+}
+
+#[tauri::command]
+pub fn save_gmail_oauth_config(
+    client_id: String,
+    client_secret: Option<String>,
+) -> Result<(), String> {
+    auth_oauth::save_oauth_config(&client_id, client_secret.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn start_gmail_oauth(app: AppHandle, state: State<'_, DbState>) -> Result<String, String> {
     let client_id = auth_oauth::load_client_id().map_err(|e| e.to_string())?;
     let pkce = auth_oauth::generate_pkce().map_err(|e| e.to_string())?;
@@ -397,6 +411,75 @@ pub fn delete_message(
 }
 
 #[tauri::command]
+pub async fn empty_trash(
+    state: State<'_, DbState>,
+    folder_id: i64,
+) -> Result<usize, String> {
+    let (folder, account) = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let folder = queries::list_cached_folders(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|f| f.id == folder_id)
+            .ok_or_else(|| format!("Folder {} not found", folder_id))?;
+        if folder.role != "trash" {
+            return Err("Only the Trash folder can be emptied.".to_string());
+        }
+        let account = queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == folder.account_id)
+            .ok_or_else(|| format!("Account {} not found", folder.account_id))?;
+        (folder, account)
+    };
+
+    // Best-effort IMAP expunge (proceed with local delete if offline/empty).
+    let session_res = match account.provider.as_str() {
+        "imap" => match pimalaya_client::load_imap_password(&account.email) {
+            Ok(password) => {
+                let creds = ImapCredentials {
+                    email: account.email.clone(),
+                    password,
+                    host: account.imap_host.clone(),
+                    port: account.imap_port,
+                };
+                pimalaya_client::connect_and_login(&creds)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        "gmail" => match auth_oauth::ensure_valid_access_token().await {
+            Ok((email, access_token)) => {
+                let payload = auth_oauth::build_xoauth2_payload(&email, &access_token);
+                pimalaya_client::connect_xoauth2(
+                    auth_oauth::GMAIL_IMAP_HOST,
+                    auth_oauth::GMAIL_IMAP_PORT,
+                    payload,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        other => Err(format!("Unsupported mail provider: {}", other)),
+    };
+
+    if let Ok(mut session) = session_res {
+        let _ = pimalaya_client::empty_folder_on_session(&mut session, &folder.name).await;
+        let _ = session.logout().await;
+    }
+
+    let deleted = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let n = queries::clear_folder_messages(&conn, folder_id).map_err(|e| e.to_string())?;
+        queries::refresh_folder_counts(&conn, folder_id).map_err(|e| e.to_string())?;
+        n
+    };
+    Ok(deleted)
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     app: AppHandle,
@@ -407,6 +490,7 @@ pub async fn send_message(
     bcc: Vec<String>,
     subject: String,
     body_text: String,
+    body_html: Option<String>,
     in_reply_to: Option<String>,
     references: Option<String>,
     attachments: Vec<OutgoingAttachment>,
@@ -428,6 +512,7 @@ pub async fn send_message(
         bcc,
         subject,
         body_text,
+        body_html,
         in_reply_to,
         references,
         attachments,

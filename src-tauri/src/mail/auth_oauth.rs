@@ -14,6 +14,8 @@ use url::Url;
 pub const KEYRING_SERVICE_GMAIL: &str = "gnamail.gmail";
 pub const KEYRING_KEY_EMAIL: &str = "email";
 pub const KEYRING_KEY_TOKENS: &str = "tokens_json";
+pub const KEYRING_KEY_OAUTH_CLIENT_ID: &str = "oauth_client_id";
+pub const KEYRING_KEY_OAUTH_CLIENT_SECRET: &str = "oauth_client_secret";
 
 pub const ENV_GOOGLE_CLIENT_ID: &str = "GNAMAIL_GOOGLE_CLIENT_ID";
 pub const ENV_GOOGLE_CLIENT_SECRET: &str = "GNAMAIL_GOOGLE_CLIENT_SECRET";
@@ -95,17 +97,65 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn save_oauth_config(
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<(), OAuthError> {
+    let trimmed_id = client_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(OAuthError::MissingClientId);
+    }
+    Entry::new(KEYRING_SERVICE_GMAIL, KEYRING_KEY_OAUTH_CLIENT_ID)?.set_password(trimmed_id)?;
+    let secret_entry = Entry::new(KEYRING_SERVICE_GMAIL, KEYRING_KEY_OAUTH_CLIENT_SECRET)?;
+    match client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) => secret_entry.set_password(secret)?,
+        None => {
+            let _ = secret_entry.delete_credential();
+        }
+    }
+    Ok(())
+}
+
 pub fn load_client_id() -> Result<String, OAuthError> {
-    std::env::var(ENV_GOOGLE_CLIENT_ID)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .ok_or(OAuthError::MissingClientId)
+    if let Ok(entry) = Entry::new(KEYRING_SERVICE_GMAIL, KEYRING_KEY_OAUTH_CLIENT_ID) {
+        if let Ok(val) = entry.get_password() {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                return Ok(trimmed);
+            }
+        }
+    }
+    if let Ok(val) = std::env::var(ENV_GOOGLE_CLIENT_ID) {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    if let Some(val) = option_env!("GNAMAIL_GOOGLE_CLIENT_ID") {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    Err(OAuthError::MissingClientId)
 }
 
 pub fn load_client_secret() -> Option<String> {
-    std::env::var(ENV_GOOGLE_CLIENT_SECRET)
-        .ok()
+    if let Ok(entry) = Entry::new(KEYRING_SERVICE_GMAIL, KEYRING_KEY_OAUTH_CLIENT_SECRET) {
+        if let Ok(val) = entry.get_password() {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    if let Ok(val) = std::env::var(ENV_GOOGLE_CLIENT_SECRET) {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    option_env!("GNAMAIL_GOOGLE_CLIENT_SECRET")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }

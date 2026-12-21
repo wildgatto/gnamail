@@ -23,6 +23,7 @@ pub struct DraftMessage {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body_text: String,
+    pub body_html: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     pub attachments: Vec<OutgoingAttachment>,
@@ -117,26 +118,73 @@ pub fn build_message(
         }
     }
 
-    let message = if draft.attachments.is_empty() {
-        builder
+    let sanitized_html = draft
+        .body_html
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| crate::mail::sanitizer::sanitize_email_html(raw, true).html);
+
+    let message = match (sanitized_html, draft.attachments.is_empty()) {
+        (None, true) => builder
             .header(ContentType::TEXT_PLAIN)
             .body(draft.body_text.clone())
-            .map_err(|e| format!("Failed to build message: {}", e))?
-    } else {
-        let mut multipart = MultiPart::mixed().singlepart(
-            SinglePart::builder()
-                .header(ContentType::TEXT_PLAIN)
-                .body(draft.body_text.clone()),
-        );
-        for att in &draft.attachments {
-            let ct = ContentType::parse(&att.mime_type)
-                .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
-            let part = Attachment::new(att.filename.clone()).body(att.bytes.clone(), ct);
-            multipart = multipart.singlepart(part);
+            .map_err(|e| format!("Failed to build message: {}", e))?,
+        (None, false) => {
+            let mut multipart = MultiPart::mixed().singlepart(
+                SinglePart::builder()
+                    .header(ContentType::TEXT_PLAIN)
+                    .body(draft.body_text.clone()),
+            );
+            for att in &draft.attachments {
+                let ct = ContentType::parse(&att.mime_type)
+                    .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+                let part = Attachment::new(att.filename.clone()).body(att.bytes.clone(), ct);
+                multipart = multipart.singlepart(part);
+            }
+            builder
+                .multipart(multipart)
+                .map_err(|e| format!("Failed to build multipart message: {}", e))?
         }
-        builder
-            .multipart(multipart)
-            .map_err(|e| format!("Failed to build multipart message: {}", e))?
+        (Some(html), true) => {
+            let alt = MultiPart::alternative()
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_PLAIN)
+                        .body(draft.body_text.clone()),
+                )
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_HTML)
+                        .body(html),
+                );
+            builder
+                .multipart(alt)
+                .map_err(|e| format!("Failed to build multipart alternative message: {}", e))?
+        }
+        (Some(html), false) => {
+            let alt = MultiPart::alternative()
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_PLAIN)
+                        .body(draft.body_text.clone()),
+                )
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_HTML)
+                        .body(html),
+                );
+            let mut multipart = MultiPart::mixed().multipart(alt);
+            for att in &draft.attachments {
+                let ct = ContentType::parse(&att.mime_type)
+                    .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+                let part = Attachment::new(att.filename.clone()).body(att.bytes.clone(), ct);
+                multipart = multipart.singlepart(part);
+            }
+            builder
+                .multipart(multipart)
+                .map_err(|e| format!("Failed to build multipart mixed+alternative message: {}", e))?
+        }
     };
 
     Ok(message)
@@ -222,6 +270,7 @@ mod tests {
             bcc: vec!["secret@example.com".to_string()],
             subject: "Re: Hello".to_string(),
             body_text: "Testing body".to_string(),
+            body_html: None,
             in_reply_to: Some("<orig-1@example.com>".to_string()),
             references: Some("<orig-1@example.com>".to_string()),
             attachments: vec![OutgoingAttachment {
@@ -242,6 +291,27 @@ mod tests {
     }
 
     #[test]
+    fn builds_multipart_alternative_html_message_and_sanitizes() {
+        let draft = DraftMessage {
+            to: vec!["alice@example.com".to_string()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "HTML Test".to_string(),
+            body_text: "Hello bold".to_string(),
+            body_html: Some("<p>Hello <b>bold</b><script>alert(1)</script></p>".to_string()),
+            in_reply_to: None,
+            references: None,
+            attachments: vec![],
+        };
+        let msg = build_message("me@example.com", "Greg", &draft).expect("build html message");
+        let raw = String::from_utf8(msg.formatted()).expect("utf8");
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("Hello bold"));
+        assert!(raw.contains("<b>bold</b>"));
+        assert!(!raw.contains("<script>"));
+    }
+
+    #[test]
     fn rejects_message_without_recipients() {
         let draft = DraftMessage {
             to: vec![],
@@ -249,6 +319,7 @@ mod tests {
             bcc: vec![],
             subject: "No recipient".to_string(),
             body_text: "Hi".to_string(),
+            body_html: None,
             in_reply_to: None,
             references: None,
             attachments: vec![],

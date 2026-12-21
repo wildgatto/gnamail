@@ -20,6 +20,8 @@ interface MessageListProps {
   loading: boolean;
   onLoadOlder?: () => void;
   loadingOlder?: boolean;
+  isTrash?: boolean;
+  onEmptyTrash?: () => Promise<void> | void;
 }
 
 const ROW_HEIGHT = 76;
@@ -51,12 +53,16 @@ export function MessageList({
   loading,
   onLoadOlder,
   loadingOlder = false,
+  isTrash = false,
+  onEmptyTrash,
 }: MessageListProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [filterMode, setFilterMode] = useState<"all" | "unread" | "flagged">(
     "all"
   );
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
 
   const filteredMessages = messages.filter((m) => {
     if (filterMode === "unread") return !m.is_read;
@@ -84,24 +90,65 @@ export function MessageList({
           placeholder="Search mail (press /)"
           className="w-full rounded border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
         />
-        <div className="flex gap-1">
-          {(["all", "unread", "flagged"] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              onClick={() => {
-                setFilterMode(mode);
-                setScrollTop(0);
-              }}
-              className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium capitalize transition-colors ${
-                filterMode === mode
-                  ? "bg-blue-600 text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-              }`}
-            >
-              {mode}
-            </button>
-          ))}
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex gap-1">
+            {(["all", "unread", "flagged"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => {
+                  setFilterMode(mode);
+                  setScrollTop(0);
+                }}
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium capitalize transition-colors ${
+                  filterMode === mode
+                    ? "bg-blue-600 text-white"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+          {isTrash && onEmptyTrash && (
+            confirmEmptyTrash ? (
+              <div className="flex items-center gap-1 text-[11px]">
+                <span className="text-red-700 dark:text-red-300">Empty Trash?</span>
+                <button
+                  type="button"
+                  disabled={emptyingTrash}
+                  onClick={async () => {
+                    setEmptyingTrash(true);
+                    try {
+                      await onEmptyTrash();
+                    } finally {
+                      setEmptyingTrash(false);
+                      setConfirmEmptyTrash(false);
+                    }
+                  }}
+                  className="rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                >
+                  {emptyingTrash ? "Emptying…" : "Confirm"}
+                </button>
+                <button
+                  type="button"
+                  disabled={emptyingTrash}
+                  onClick={() => setConfirmEmptyTrash(false)}
+                  className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmEmptyTrash(true)}
+                className="rounded border border-red-200 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950"
+              >
+                Empty Trash
+              </button>
+            )
+          )}
         </div>
       </div>
 

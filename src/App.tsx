@@ -26,6 +26,13 @@ const PAGE_LIMIT = 50;
 const IMAP_PRESETS = [
   { id: "custom", label: "Custom IMAP", host: "", port: 993, caldavUrl: "" },
   {
+    id: "gmail-app-password",
+    label: "Gmail (App Password)",
+    host: "imap.gmail.com",
+    port: 993,
+    caldavUrl: "",
+  },
+  {
     id: "purelymail",
     label: "Purelymail",
     host: "imap.purelymail.com",
@@ -51,6 +58,12 @@ const IMAP_PRESETS = [
 export function App() {
   const [accounts, setAccounts] = useState<AccountRecord[]>([]);
   const [gmailConnecting, setGmailConnecting] = useState<boolean>(false);
+  const [gmailOAuthConfigured, setGmailOAuthConfigured] =
+    useState<boolean>(false);
+  const [showGmailOAuthFields, setShowGmailOAuthFields] =
+    useState<boolean>(false);
+  const [gmailClientId, setGmailClientId] = useState<string>("");
+  const [gmailClientSecret, setGmailClientSecret] = useState<string>("");
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
   const [addMode, setAddMode] = useState<"imap" | "gmail">("imap");
   const [presetId, setPresetId] = useState<string>("custom");
@@ -83,6 +96,30 @@ export function App() {
       : "system";
   });
   const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+  const [alwaysLoadRemoteImages, setAlwaysLoadRemoteImages] = useState<boolean>(
+    () => window.localStorage.getItem("gnamail.alwaysLoadRemoteImages") === "true"
+  );
+
+  useEffect(() => {
+    window.localStorage.setItem(
+      "gnamail.alwaysLoadRemoteImages",
+      String(alwaysLoadRemoteImages)
+    );
+  }, [alwaysLoadRemoteImages]);
+
+  useEffect(() => {
+    if (showAddModal && addMode === "gmail") {
+      invoke<boolean>("has_gmail_oauth_config")
+        .then((ok) => {
+          setGmailOAuthConfigured(ok);
+          if (!ok) setShowGmailOAuthFields(true);
+        })
+        .catch(() => {
+          setGmailOAuthConfigured(false);
+          setShowGmailOAuthFields(true);
+        });
+    }
+  }, [showAddModal, addMode]);
 
   useEffect(() => {
     window.localStorage.setItem("gnamail.theme", theme);
@@ -273,8 +310,22 @@ export function App() {
     setAddError(null);
     setError(null);
     try {
+      const trimmedId = gmailClientId.trim();
+      if (trimmedId) {
+        await invoke("save_gmail_oauth_config", {
+          clientId: trimmedId,
+          clientSecret: gmailClientSecret.trim() || null,
+        });
+        setGmailOAuthConfigured(true);
+      } else if (!gmailOAuthConfigured) {
+        setAddError("Please enter your Google OAuth Client ID first.");
+        setShowGmailOAuthFields(true);
+        setGmailConnecting(false);
+        return;
+      }
       const email = await invoke<string>("start_gmail_oauth");
       setShowAddModal(false);
+      setGmailClientSecret("");
       showToast(`Connected Gmail: ${email}`);
       await loadAccounts();
       const latest = await loadFolders();
@@ -286,6 +337,9 @@ export function App() {
       setGmailConnecting(false);
     }
   }, [
+    gmailClientId,
+    gmailClientSecret,
+    gmailOAuthConfigured,
     selectedFolder,
     debouncedQuery,
     loadAccounts,
@@ -315,6 +369,15 @@ export function App() {
       unlisten?.();
     };
   }, [loadFolders]);
+
+  const activeFolderRecord = useMemo(
+    () =>
+      selectedFolder === "UNIFIED_INBOX"
+        ? null
+        : folders.find((f) => f.id === selectedFolder) ?? null,
+    [selectedFolder, folders]
+  );
+  const isTrashFolder = activeFolderRecord?.role === "trash";
 
   const selectedMessage = useMemo(
     () => messages.find((m) => m.id === selectedMessageId) ?? null,
@@ -393,14 +456,33 @@ export function App() {
       removeMessageOptimistically(messageId);
       try {
         await invoke("delete_message", { messageId });
-        showToast("Moved to Trash");
+        showToast(isTrashFolder ? "Deleted forever" : "Moved to Trash");
         void loadFolders();
       } catch (err) {
         setError(String(err));
       }
     },
-    [loadFolders, removeMessageOptimistically, showToast]
+    [isTrashFolder, loadFolders, removeMessageOptimistically, showToast]
   );
+
+  const handleEmptyTrash = useCallback(async () => {
+    if (selectedFolder === "UNIFIED_INBOX" || !isTrashFolder) return;
+    try {
+      await invoke("empty_trash", { folderId: selectedFolder });
+      showToast("Trash emptied");
+      const latest = await loadFolders();
+      await loadMessagesForSelection(selectedFolder, latest, debouncedQuery);
+    } catch (err) {
+      setError(String(err));
+    }
+  }, [
+    selectedFolder,
+    isTrashFolder,
+    loadFolders,
+    loadMessagesForSelection,
+    debouncedQuery,
+    showToast,
+  ]);
 
   const openComposer = useCallback(() => {
     const defaultAccount = accounts[0];
@@ -609,6 +691,8 @@ export function App() {
               searchInputRef={searchInputRef}
               loading={loading}
               loadingOlder={loadingOlder}
+              isTrash={isTrashFolder}
+              onEmptyTrash={isTrashFolder ? handleEmptyTrash : undefined}
               onLoadOlder={
                 selectedFolder !== "UNIFIED_INBOX"
                   ? async () => {
@@ -663,6 +747,12 @@ export function App() {
               onDelete={() =>
                 selectedMessage && void handleDeleteMessage(selectedMessage.id)
               }
+              isTrash={isTrashFolder}
+              alwaysLoadRemoteImages={alwaysLoadRemoteImages}
+              onAlwaysLoadRemoteImages={() => {
+                setAlwaysLoadRemoteImages(true);
+                showToast("Always loading remote images");
+              }}
               onToast={showToast}
             />
           </>
@@ -709,6 +799,8 @@ export function App() {
           accounts={accounts}
           theme={theme}
           onChangeTheme={setTheme}
+          alwaysLoadRemoteImages={alwaysLoadRemoteImages}
+          onChangeAlwaysLoadRemoteImages={setAlwaysLoadRemoteImages}
           onClose={() => setShowSettings(false)}
           onAccountsChanged={async () => {
             await loadAccounts();
@@ -859,9 +951,52 @@ export function App() {
             ) : (
               <div className="mt-3 space-y-3 text-xs text-slate-600 dark:text-slate-300">
                 <p>
-                  Sign in with Google via OAuth2 + PKCE. Tokens are stored securely
-                  in your OS keyring (<code>gnamail.gmail</code>).
+                  Sign in with Google via OAuth2 + PKCE. Credentials and tokens are
+                  stored securely in your OS keyring (<code>gnamail.gmail</code>).
                 </p>
+
+                {gmailOAuthConfigured && !showGmailOAuthFields ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowGmailOAuthFields(true)}
+                    className="text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    Update Google OAuth Client ID / Secret
+                  </button>
+                ) : (
+                  <div className="space-y-2 rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-950/60">
+                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                      Google OAuth Client ID
+                      <input
+                        type="text"
+                        value={gmailClientId}
+                        onChange={(e) => setGmailClientId(e.target.value)}
+                        placeholder="123456789-abc.apps.googleusercontent.com"
+                        className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                      Client Secret (optional)
+                      <input
+                        type="password"
+                        value={gmailClientSecret}
+                        onChange={(e) => setGmailClientSecret(e.target.value)}
+                        placeholder="Leave blank for public Desktop apps"
+                        className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                    {gmailOAuthConfigured && (
+                      <button
+                        type="button"
+                        onClick={() => setShowGmailOAuthFields(false)}
+                        className="text-[11px] text-slate-500 hover:underline"
+                      >
+                        Hide
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex justify-end gap-2 pt-1">
                   <button
                     type="button"

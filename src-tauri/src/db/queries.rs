@@ -876,10 +876,10 @@ pub fn move_message_to_role(
     target_role: &str,
 ) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
-    let meta: Option<(i64, i64, String, u32, Option<String>, String)> = tx
+    let meta: Option<(i64, i64, String, String, u32, Option<String>, String)> = tx
         .query_row(
             r#"
-            SELECT m.account_id, m.folder_id, f.name, m.uid, m.message_id, a.provider
+            SELECT m.account_id, m.folder_id, f.name, f.role, m.uid, m.message_id, a.provider
             FROM messages m
             JOIN folders f ON f.id = m.folder_id
             JOIN accounts a ON a.id = m.account_id
@@ -891,28 +891,31 @@ pub fn move_message_to_role(
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
-                    r.get::<_, i64>(3)? as u32,
-                    r.get(4)?,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? as u32,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
 
-    let Some((account_id, source_folder_id, source_folder, uid, message_id_hdr, provider)) = meta
+    let Some((account_id, source_folder_id, source_folder, source_role, uid, message_id_hdr, provider)) = meta
     else {
         return Ok(false);
     };
 
-    let target_folder: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT id, name FROM folders WHERE account_id = ?1 AND role = ?2 ORDER BY id ASC LIMIT 1",
+    let target_folder_name = if target_role == "trash" && source_role == "trash" {
+        // Already in Trash: permanently expunge instead of moving to Trash again.
+        None
+    } else {
+        tx.query_row(
+            "SELECT name FROM folders WHERE account_id = ?1 AND role = ?2 ORDER BY id ASC LIMIT 1",
             params![account_id, target_role],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get::<_, String>(0),
         )
-        .optional()?;
-
-    let target_folder_name = target_folder.as_ref().map(|(_, n)| n.clone());
+        .optional()?
+    };
 
     tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
     refresh_folder_counts(&tx, source_folder_id)?;

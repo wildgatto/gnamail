@@ -581,6 +581,38 @@ pub async fn move_or_delete_on_session(
     Ok(())
 }
 
+pub async fn empty_folder_on_session(
+    session: &mut ImapSession,
+    folder: &str,
+) -> Result<(), MailError> {
+    let mailbox = session
+        .select(folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP SELECT '{}' failed: {}", folder, e)))?;
+
+    if mailbox.exists == 0 {
+        return Ok(());
+    }
+
+    let _: Vec<_> = session
+        .store("1:*", "+FLAGS.SILENT (\\Deleted)")
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP STORE \\Deleted failed: {}", e)))?
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP STORE stream failed: {}", e)))?;
+
+    let _: Vec<_> = session
+        .expunge()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP EXPUNGE failed: {}", e)))?
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP EXPUNGE stream failed: {}", e)))?;
+
+    Ok(())
+}
+
 pub async fn append_message_on_session(
     session: &mut ImapSession,
     folder: &str,
