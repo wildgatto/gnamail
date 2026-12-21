@@ -7,6 +7,8 @@ export interface AccountRecord {
   imap_port: number;
   smtp_host: string;
   smtp_port: number;
+  caldav_url: string;
+  signature: string;
 }
 
 export interface FolderInfo {
@@ -82,4 +84,30 @@ export interface MessageBodyResponse {
   body_text: string;
   blocked_remote_images: boolean;
   attachments: AttachmentRecord[];
+}
+
+export interface CalendarEventRecord {
+  id: number;
+  account_id: number;
+  uid: string;
+  calendar_id: string;
+  summary: string;
+  description: string;
+  location: string;
+  start_utc: string;
+  end_utc: string;
+  all_day: boolean;
+  rrule: string | null;
+  etag: string | null;
+}
+
+export interface ContactRecord {
+  id: number;
+  account_id: number | null;
+  email: string;
+  display_name: string;
+  phone: string;
+  organization: string;
+  source: string;
+  created_at: string;
 }

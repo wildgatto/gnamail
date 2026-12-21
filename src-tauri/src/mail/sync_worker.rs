@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6,6 +7,9 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
+
+static INITIAL_SYNC_DONE: AtomicBool = AtomicBool::new(false);
 
 use crate::db::queries;
 use crate::mail::auth_oauth::{self, GMAIL_IMAP_HOST, GMAIL_IMAP_PORT};
@@ -76,12 +80,15 @@ async fn sync_session_folders(
                 if let Ok(true) = queries::upsert_envelope(&conn, account_id, folder_id, env) {
                     inserted += 1;
                 }
+                let _ = queries::harvest_contact_from_header(&conn, account_id, &env.from_addr);
+                let _ = queries::harvest_contact_from_header(&conn, account_id, &env.to_addr);
             }
             let _ = queries::refresh_folder_counts(&conn, folder_id);
             inserted
         };
 
         if new_count > 0 {
+            let folder_name = folder.name.clone();
             let _ = app.emit(
                 "mail:updated",
                 MailUpdatedPayload {
@@ -90,6 +97,14 @@ async fn sync_session_folders(
                     new_messages: new_count,
                 },
             );
+            if INITIAL_SYNC_DONE.load(Ordering::Relaxed) && folder.role == "inbox" {
+                let body = if new_count == 1 {
+                    format!("1 new message in {}", folder_name)
+                } else {
+                    format!("{} new messages in {}", new_count, folder_name)
+                };
+                let _ = app.notification().builder().title("GnáMail").body(body).show();
+            }
         }
     }
 
@@ -335,13 +350,57 @@ pub fn kick_sync_queue(app: AppHandle, db: Arc<Mutex<Connection>>) {
     });
 }
 
+/// Sync all configured CalDAV and Google Calendar accounts into SQLite.
+pub async fn sync_calendars_once(db: &Arc<Mutex<Connection>>) -> Result<usize, String> {
+    let accounts = {
+        let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::list_accounts(&conn).map_err(|e| e.to_string())?
+    };
+
+    let mut total = 0usize;
+    for acct in accounts {
+        match acct.provider.as_str() {
+            "imap" if !acct.caldav_url.trim().is_empty() => {
+                if let Ok(password) = pimalaya_client::load_imap_password(&acct.email) {
+                    if let Ok(n) =
+                        crate::calendar::caldav::sync_caldav_account(&acct, &password, db).await
+                    {
+                        total += n;
+                    }
+                }
+            }
+            "gmail" => {
+                if let Ok((_email, access_token)) = auth_oauth::ensure_valid_access_token().await {
+                    if let Ok(n) = crate::calendar::caldav::sync_google_calendar(
+                        acct.id,
+                        &access_token,
+                        db,
+                    )
+                    .await
+                    {
+                        total += n;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(total)
+}
+
 /// Spawn the background tokio sync worker loop.
 pub fn spawn_sync_worker(app: AppHandle, db: Arc<Mutex<Connection>>) {
     tauri::async_runtime::spawn(async move {
+        let mut tick: u64 = 0;
         loop {
             let _ = process_sync_queue(&app, &db).await;
             let _ = sync_once(&app, &db).await;
             let _ = sync_gmail_once(&app, &db).await;
+            if tick % 5 == 0 {
+                let _ = sync_calendars_once(&db).await;
+            }
+            INITIAL_SYNC_DONE.store(true, Ordering::Relaxed);
+            tick = tick.wrapping_add(1);
             tokio::time::sleep(Duration::from_secs(SYNC_INTERVAL_SECS)).await;
         }
     });

@@ -13,6 +13,24 @@ pub struct AccountRecord {
     pub imap_port: u16,
     pub smtp_host: String,
     pub smtp_port: u16,
+    pub caldav_url: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarEventRecord {
+    pub id: i64,
+    pub account_id: i64,
+    pub uid: String,
+    pub calendar_id: String,
+    pub summary: String,
+    pub description: String,
+    pub location: String,
+    pub start_utc: String,
+    pub end_utc: String,
+    pub all_day: bool,
+    pub rrule: Option<String>,
+    pub etag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,9 +103,165 @@ pub struct SyncQueueJob {
     pub retry_count: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactRecord {
+    pub id: i64,
+    pub account_id: Option<i64>,
+    pub email: String,
+    pub display_name: String,
+    pub phone: String,
+    pub organization: String,
+    pub source: String,
+    pub created_at: String,
+}
+
+pub fn list_contacts(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ContactRecord>> {
+    let lim = limit.max(1).min(500) as i64;
+    let trimmed = query.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, email, display_name, phone, organization, source, created_at
+             FROM contacts
+             ORDER BY LOWER(COALESCE(NULLIF(display_name, ''), email)) ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], |row| {
+            Ok(ContactRecord {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                email: row.get(2)?,
+                display_name: row.get(3)?,
+                phone: row.get(4)?,
+                organization: row.get(5)?,
+                source: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    } else {
+        let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, email, display_name, phone, organization, source, created_at
+             FROM contacts
+             WHERE LOWER(email) LIKE ?1
+                OR LOWER(display_name) LIKE ?1
+                OR LOWER(organization) LIKE ?1
+             ORDER BY LOWER(COALESCE(NULLIF(display_name, ''), email)) ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, lim], |row| {
+            Ok(ContactRecord {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                email: row.get(2)?,
+                display_name: row.get(3)?,
+                phone: row.get(4)?,
+                organization: row.get(5)?,
+                source: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+}
+
+pub fn upsert_contact(
+    conn: &Connection,
+    account_id: Option<i64>,
+    email: &str,
+    display_name: &str,
+    phone: &str,
+    organization: &str,
+    source: &str,
+) -> Result<ContactRecord> {
+    let norm_email = email.trim().to_ascii_lowercase();
+    conn.execute(
+        "INSERT INTO contacts (account_id, email, display_name, phone, organization, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(email) DO UPDATE SET
+           display_name = excluded.display_name,
+           phone = excluded.phone,
+           organization = excluded.organization,
+           source = excluded.source",
+        params![
+            account_id,
+            norm_email,
+            display_name.trim(),
+            phone.trim(),
+            organization.trim(),
+            source
+        ],
+    )?;
+    conn.query_row(
+        "SELECT id, account_id, email, display_name, phone, organization, source, created_at
+         FROM contacts WHERE email = ?1",
+        params![norm_email],
+        |row| {
+            Ok(ContactRecord {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                email: row.get(2)?,
+                display_name: row.get(3)?,
+                phone: row.get(4)?,
+                organization: row.get(5)?,
+                source: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        },
+    )
+}
+
+pub fn delete_contact(conn: &Connection, id: i64) -> Result<usize> {
+    conn.execute("DELETE FROM contacts WHERE id = ?1", params![id])
+}
+
+/// Parse one or more comma-separated `"Display Name <email>"` entries and insert them
+/// with `source = 'harvested'` using `ON CONFLICT(email) DO NOTHING` so manual edits
+/// are never overwritten.
+pub fn harvest_contact_from_header(
+    conn: &Connection,
+    account_id: i64,
+    raw_header: &str,
+) -> Result<usize> {
+    let mut inserted = 0usize;
+    for part in raw_header.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (display_name, email) = if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+            if gt > lt {
+                let name = trimmed[..lt].trim().trim_matches('"').trim();
+                let addr = trimmed[lt + 1..gt].trim();
+                (name, addr)
+            } else {
+                ("", trimmed)
+            }
+        } else {
+            ("", trimmed)
+        };
+        let norm_email = email.trim().to_ascii_lowercase();
+        if !norm_email.contains('@') || norm_email.contains(' ') {
+            continue;
+        }
+        let changed = conn.execute(
+            "INSERT INTO contacts (account_id, email, display_name, phone, organization, source)
+             VALUES (?1, ?2, ?3, '', '', 'harvested')
+             ON CONFLICT(email) DO NOTHING",
+            params![account_id, norm_email, display_name],
+        )?;
+        inserted += changed;
+    }
+    Ok(inserted)
+}
+
 pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, email, provider, display_name, imap_host, imap_port, smtp_host, smtp_port FROM accounts ORDER BY id ASC",
+        "SELECT id, email, provider, display_name, imap_host, imap_port, smtp_host, smtp_port, caldav_url, signature FROM accounts ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(AccountRecord {
@@ -99,13 +273,83 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountRecord>> {
             imap_port: row.get::<_, i64>(5)? as u16,
             smtp_host: row.get(6)?,
             smtp_port: row.get::<_, i64>(7)? as u16,
+            caldav_url: row.get(8)?,
+            signature: row.get(9)?,
         })
     })?;
     rows.collect()
 }
 
+pub fn update_account_settings(
+    conn: &Connection,
+    account_id: i64,
+    display_name: &str,
+    smtp_host: &str,
+    smtp_port: u16,
+    caldav_url: &str,
+    signature: &str,
+) -> Result<usize> {
+    conn.execute(
+        "UPDATE accounts
+         SET display_name = ?1,
+             smtp_host = ?2,
+             smtp_port = ?3,
+             caldav_url = ?4,
+             signature = ?5
+         WHERE id = ?6",
+        params![
+            display_name.trim(),
+            smtp_host.trim(),
+            smtp_port as i64,
+            caldav_url.trim(),
+            signature,
+            account_id
+        ],
+    )
+}
+
 pub fn delete_account(conn: &Connection, account_id: i64) -> Result<usize> {
     conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_account_full(
+    conn: &Connection,
+    email: &str,
+    provider: &str,
+    imap_host: &str,
+    imap_port: u16,
+    smtp_host: &str,
+    smtp_port: u16,
+    caldav_url: &str,
+) -> Result<i64> {
+    conn.execute(
+        r#"
+        INSERT INTO accounts (email, provider, imap_host, imap_port, smtp_host, smtp_port, caldav_url)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(email) DO UPDATE SET
+            provider = excluded.provider,
+            imap_host = excluded.imap_host,
+            imap_port = excluded.imap_port,
+            smtp_host = excluded.smtp_host,
+            smtp_port = excluded.smtp_port,
+            caldav_url = excluded.caldav_url
+        "#,
+        params![
+            email,
+            provider,
+            imap_host,
+            imap_port,
+            smtp_host,
+            smtp_port,
+            caldav_url
+        ],
+    )?;
+    conn.query_row(
+        "SELECT id FROM accounts WHERE email = ?1",
+        params![email],
+        |r| r.get(0),
+    )
 }
 
 pub fn upsert_account_with_smtp(
@@ -117,23 +361,15 @@ pub fn upsert_account_with_smtp(
     smtp_host: &str,
     smtp_port: u16,
 ) -> Result<i64> {
-    conn.execute(
-        r#"
-        INSERT INTO accounts (email, provider, imap_host, imap_port, smtp_host, smtp_port)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        ON CONFLICT(email) DO UPDATE SET
-            provider = excluded.provider,
-            imap_host = excluded.imap_host,
-            imap_port = excluded.imap_port,
-            smtp_host = excluded.smtp_host,
-            smtp_port = excluded.smtp_port
-        "#,
-        params![email, provider, imap_host, imap_port, smtp_host, smtp_port],
-    )?;
-    conn.query_row(
-        "SELECT id FROM accounts WHERE email = ?1",
-        params![email],
-        |r| r.get(0),
+    upsert_account_full(
+        conn,
+        email,
+        provider,
+        imap_host,
+        imap_port,
+        smtp_host,
+        smtp_port,
+        "",
     )
 }
 
@@ -749,6 +985,100 @@ pub fn mark_sync_job_retry(conn: &Connection, job_id: i64, _error_msg: &str) -> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_calendar_event(
+    conn: &Connection,
+    account_id: i64,
+    uid: &str,
+    calendar_id: &str,
+    summary: &str,
+    description: &str,
+    location: &str,
+    start_utc: &str,
+    end_utc: &str,
+    all_day: bool,
+    rrule: Option<&str>,
+    etag: Option<&str>,
+) -> Result<i64> {
+    conn.execute(
+        r#"
+        INSERT INTO calendar_events (
+            account_id, uid, calendar_id, summary, description, location,
+            start_utc, end_utc, all_day, rrule, etag
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(account_id, uid) DO UPDATE SET
+            calendar_id = excluded.calendar_id,
+            summary = excluded.summary,
+            description = excluded.description,
+            location = excluded.location,
+            start_utc = excluded.start_utc,
+            end_utc = excluded.end_utc,
+            all_day = excluded.all_day,
+            rrule = excluded.rrule,
+            etag = COALESCE(excluded.etag, calendar_events.etag)
+        "#,
+        params![
+            account_id,
+            uid,
+            calendar_id,
+            summary,
+            description,
+            location,
+            start_utc,
+            end_utc,
+            if all_day { 1 } else { 0 },
+            rrule,
+            etag,
+        ],
+    )?;
+    conn.query_row(
+        "SELECT id FROM calendar_events WHERE account_id = ?1 AND uid = ?2",
+        params![account_id, uid],
+        |r| r.get(0),
+    )
+}
+
+pub fn list_calendar_events(
+    conn: &Connection,
+    start_utc: &str,
+    end_utc: &str,
+) -> Result<Vec<CalendarEventRecord>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, account_id, uid, calendar_id, summary, description, location,
+               start_utc, end_utc, all_day, rrule, etag
+        FROM calendar_events
+        WHERE start_utc <= ?2 AND end_utc >= ?1
+        ORDER BY all_day DESC, start_utc ASC, id ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![start_utc, end_utc], |row| {
+        Ok(CalendarEventRecord {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            uid: row.get(2)?,
+            calendar_id: row.get(3)?,
+            summary: row.get(4)?,
+            description: row.get(5)?,
+            location: row.get(6)?,
+            start_utc: row.get(7)?,
+            end_utc: row.get(8)?,
+            all_day: row.get::<_, i64>(9)? != 0,
+            rrule: row.get(10)?,
+            etag: row.get(11)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn delete_calendar_event(conn: &Connection, event_id: i64) -> Result<usize> {
+    conn.execute(
+        "DELETE FROM calendar_events WHERE id = ?1",
+        params![event_id],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,5 +1205,136 @@ mod tests {
             .unwrap();
         assert_eq!(status, "failed");
         assert_eq!(list_pending_sync_jobs(&conn, 20).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn calendar_event_upsert_and_range_query() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        init_db(&conn).expect("init db");
+
+        let acct = upsert_account_full(
+            &conn,
+            "cal@example.com",
+            "imap",
+            "imap.example.com",
+            993,
+            "smtp.example.com",
+            465,
+            "https://caldav.example.com/dav/",
+        )
+        .unwrap();
+
+        let id1 = upsert_calendar_event(
+            &conn,
+            acct,
+            "evt-1@gnamail",
+            "primary",
+            "Team Standup",
+            "Daily sync",
+            "Room A",
+            "2026-12-21T09:00:00Z",
+            "2026-12-21T09:30:00Z",
+            false,
+            Some("FREQ=DAILY;COUNT=5"),
+            Some("etag-1"),
+        )
+        .unwrap();
+        let _id2 = upsert_calendar_event(
+            &conn,
+            acct,
+            "evt-2@gnamail",
+            "primary",
+            "Company Holiday",
+            "",
+            "",
+            "2026-12-25T00:00:00Z",
+            "2026-12-25T23:59:59Z",
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Update existing UID
+        let id1_again = upsert_calendar_event(
+            &conn,
+            acct,
+            "evt-1@gnamail",
+            "primary",
+            "Team Standup (Updated)",
+            "Daily sync",
+            "Room B",
+            "2026-12-21T09:00:00Z",
+            "2026-12-21T09:30:00Z",
+            false,
+            Some("FREQ=DAILY;COUNT=5"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(id1, id1_again);
+
+        let dec_events = list_calendar_events(&conn, "2026-12-01T00:00:00Z", "2026-12-31T23:59:59Z").unwrap();
+        assert_eq!(dec_events.len(), 2);
+
+        let day21 = list_calendar_events(&conn, "2026-12-21T00:00:00Z", "2026-12-21T23:59:59Z").unwrap();
+        assert_eq!(day21.len(), 1);
+        assert_eq!(day21[0].summary, "Team Standup (Updated)");
+        assert_eq!(day21[0].location, "Room B");
+        assert_eq!(day21[0].rrule.as_deref(), Some("FREQ=DAILY;COUNT=5"));
+        assert_eq!(day21[0].etag.as_deref(), Some("etag-1"));
+
+        assert_eq!(delete_calendar_event(&conn, id1).unwrap(), 1);
+        let remaining = list_calendar_events(&conn, "2026-12-01T00:00:00Z", "2026-12-31T23:59:59Z").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].all_day);
+    }
+
+    #[test]
+    fn harvest_contact_preserves_manual_and_filters() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        init_db(&conn).expect("init db");
+
+        let acct = upsert_account(&conn, "me@example.com", "imap", "imap.example.com", 993)
+            .expect("upsert account");
+
+        // Manual contact added first
+        let manual = upsert_contact(
+            &conn,
+            Some(acct),
+            "Alice@Example.com",
+            "Alice Manual",
+            "555-0100",
+            "Acme Corp",
+            "manual",
+        )
+        .unwrap();
+        assert_eq!(manual.email, "alice@example.com");
+        assert_eq!(manual.source, "manual");
+
+        // Harvesting same email + a new contact must NOT overwrite Alice's manual record
+        let inserted = harvest_contact_from_header(
+            &conn,
+            acct,
+            "\"Alice Harvested\" <alice@example.com>, Bob Builder <bob@builder.org>",
+        )
+        .unwrap();
+        assert_eq!(inserted, 1);
+
+        let all = list_contacts(&conn, None, 50).unwrap();
+        assert_eq!(all.len(), 2);
+
+        let alice_hits = list_contacts(&conn, Some("acme"), 50).unwrap();
+        assert_eq!(alice_hits.len(), 1);
+        assert_eq!(alice_hits[0].display_name, "Alice Manual");
+        assert_eq!(alice_hits[0].phone, "555-0100");
+        assert_eq!(alice_hits[0].source, "manual");
+
+        let bob_hits = list_contacts(&conn, Some("builder"), 50).unwrap();
+        assert_eq!(bob_hits.len(), 1);
+        assert_eq!(bob_hits[0].display_name, "Bob Builder");
+        assert_eq!(bob_hits[0].source, "harvested");
+
+        assert_eq!(delete_contact(&conn, bob_hits[0].id).unwrap(), 1);
+        assert_eq!(list_contacts(&conn, None, 50).unwrap().len(), 1);
     }
 }

@@ -18,6 +18,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             imap_port     INTEGER NOT NULL DEFAULT 993,
             smtp_host     TEXT NOT NULL DEFAULT '',
             smtp_port     INTEGER NOT NULL DEFAULT 465,
+            caldav_url    TEXT NOT NULL DEFAULT '',
+            signature     TEXT NOT NULL DEFAULT '',
             created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         );
 
@@ -105,14 +107,27 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
             uid          TEXT NOT NULL,
+            calendar_id  TEXT NOT NULL DEFAULT 'primary',
             summary      TEXT NOT NULL DEFAULT '',
             description  TEXT NOT NULL DEFAULT '',
             location     TEXT NOT NULL DEFAULT '',
             start_utc    TEXT NOT NULL,
             end_utc      TEXT NOT NULL,
             all_day      INTEGER NOT NULL DEFAULT 0,
+            rrule        TEXT,
             etag         TEXT,
             UNIQUE(account_id, uid)
+        );
+
+        CREATE TABLE IF NOT EXISTS contacts (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id   INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+            email        TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL DEFAULT '',
+            phone        TEXT NOT NULL DEFAULT '',
+            organization TEXT NOT NULL DEFAULT '',
+            source       TEXT NOT NULL DEFAULT 'manual',
+            created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         );
         "#,
     )?;
@@ -133,6 +148,33 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             "ALTER TABLE accounts ADD COLUMN smtp_port INTEGER NOT NULL DEFAULT 465",
             [],
         )?;
+    }
+    if !cols.iter().any(|c| c == "caldav_url") {
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN caldav_url TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "signature") {
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    // Idempotent migrations for calendar_events columns.
+    let mut cal_stmt = conn.prepare("PRAGMA table_info(calendar_events);")?;
+    let cal_cols: Vec<String> = cal_stmt
+        .query_map([], |row| row.get(1))?
+        .collect::<Result<Vec<_>>>()?;
+    if !cal_cols.iter().any(|c| c == "calendar_id") {
+        conn.execute(
+            "ALTER TABLE calendar_events ADD COLUMN calendar_id TEXT NOT NULL DEFAULT 'primary'",
+            [],
+        )?;
+    }
+    if !cal_cols.iter().any(|c| c == "rrule") {
+        conn.execute("ALTER TABLE calendar_events ADD COLUMN rrule TEXT", [])?;
     }
 
     Ok(())
@@ -160,6 +202,7 @@ mod tests {
             "messages_fts",
             "sync_queue",
             "calendar_events",
+            "contacts",
         ];
         for table in expected {
             let exists: i64 = conn

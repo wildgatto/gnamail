@@ -95,6 +95,25 @@
   - `src/components/MessageList/MessageList.tsx`: added quick filter pills (`All`, `Unread`, `Flagged`) and `"Load older messages"` pagination button when `messages.length >= 50`.
   - `src/App.tsx`: drag-resizable 3-pane dividers for Sidebar and MessageList with min/max bounds and `localStorage` persistence.
 - Verification: `cargo test` (20 passed, 0 failed), `cargo check` (1 pre-existing `rustls` deprecation warning), and `npm ci && npm run build` all pass.
+- Implemented Calendar sync (CalDAV + Google Calendar) and `CalendarView`:
+  - `src-tauri/Cargo.toml`: added `icalendar = "0.16"`.
+  - `src-tauri/src/db/schema.rs` & `queries.rs`: added idempotent `accounts.caldav_url`, `calendar_events.calendar_id`, and `calendar_events.rrule` migrations; added `upsert_account_full`, `CalendarEventRecord`, `upsert_calendar_event`, `list_calendar_events`, and `delete_calendar_event`.
+  - `src-tauri/src/mail/auth_oauth.rs`: added `https://www.googleapis.com/auth/calendar.events` to `GMAIL_SCOPES`.
+  - `src-tauri/src/calendar/parser.rs`: implemented `parse_ics_events` using `icalendar` (timed, all-day, and `RRULE` VEVENTs).
+  - `src-tauri/src/calendar/caldav.rs`: implemented `sync_caldav_account` (`PROPFIND` + `REPORT` `calendar-query`), `sync_google_calendar` (±90d `singleEvents=true`), and `create_event_local_and_remote`.
+  - `src-tauri/src/commands.rs`, `lib.rs`, & `mail/sync_worker.rs`: exposed `list_calendar_events`, `sync_calendars`, `create_calendar_event`, `delete_calendar_event`, added optional `caldav_url` to `add_imap_account`, and scheduled `sync_calendars_once` inside `spawn_sync_worker`.
+  - `src/types/mail.ts`, `src/components/CalendarView/CalendarView.tsx`, & `src/App.tsx`: built Month / Week / Agenda views, detail drawer, New Event modal, and wired optional `CalDAV URL` (auto-filled by presets) into the Add Account modal.
+- Implemented Contacts directory and Composer recipient autocomplete:
+  - `src-tauri/src/db/schema.rs` & `queries.rs`: added `contacts` table, `ContactRecord`, `list_contacts`, `upsert_contact`, `delete_contact`, and `harvest_contact_from_header` (`ON CONFLICT(email) DO NOTHING` so manual edits are never overwritten); added `harvest_contact_preserves_manual_and_filters` unit test.
+  - `src-tauri/src/mail/sync_worker.rs`: calls `harvest_contact_from_header` on `env.from_addr` and `env.to_addr` during envelope sync.
+  - `src-tauri/src/commands.rs` & `lib.rs`: exposed and registered `list_contacts`, `save_contact`, and `delete_contact`.
+  - `src/types/mail.ts`, `src/components/ContactsView/ContactsView.tsx`, `src/components/Composer/Composer.tsx`, & `src/App.tsx`: added searchable `ContactsView` (initials avatar, `Manual`/`Auto` badge, Edit/Delete, Add Contact modal, Send Email button), wired `To`/`Cc`/`Bcc` autocomplete dropdown in `Composer`, and replaced the Contacts placeholder in `App.tsx`.
+- Added native desktop notifications, system tray / macOS menu bar icon, and Settings modal:
+  - `src-tauri/Cargo.toml` & `capabilities/default.json`: enabled `tray-icon` on `tauri`, added `tauri-plugin-notification = "2"`, and granted `notification:default` permission.
+  - `src-tauri/src/lib.rs`: registered `tauri_plugin_notification::init()`, built `TrayIconBuilder` with `Show / Hide GnáMail`, `Sync Now`, and `Quit` menu items, and toggled main window on tray click.
+  - `src-tauri/src/mail/sync_worker.rs`: guarded startup sync with `INITIAL_SYNC_DONE` (`AtomicBool`) so subsequent `inbox` syncs with `new_messages > 0` emit native OS notifications without startup spam.
+  - `src-tauri/src/db/schema.rs`, `queries.rs`, `commands.rs`, & `lib.rs`: added idempotent `accounts.signature` migration and exposed `update_account_settings`.
+  - `src/components/Settings/SettingsModal.tsx`, `src/components/Sidebar/Sidebar.tsx`, & `src/App.tsx`: added `SettingsModal` (System/Light/Dark theme persisted in `localStorage`, inline account editing for Display Name / SMTP / CalDAV / Signature, and Remove Account with confirmation), added **Sync** and **Settings** buttons to the sidebar header, and appended account signatures in `Composer`.
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 
 ## Google Cloud Console Setup (Gmail OAuth2 Local Testing)

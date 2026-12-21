@@ -10,6 +10,9 @@ interface SidebarProps {
   activeSection: AppSection;
   onSelectSection: (section: AppSection) => void;
   onOpenAddAccount: () => void;
+  onOpenSettings: () => void;
+  onSyncNow: () => void;
+  syncing?: boolean;
   onCompose: () => void;
 }
 
@@ -21,6 +24,9 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   onOpenAddAccount,
+  onOpenSettings,
+  onSyncNow,
+  syncing = false,
   onCompose,
 }: SidebarProps) {
   const totalUnread = folders.reduce((sum, f) => sum + f.unread_count, 0);
@@ -32,27 +38,49 @@ export function Sidebar({
   return (
     <aside className="flex h-full flex-col border-r border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900">
       <div className="border-b border-slate-200 px-3 py-3 dark:border-slate-800">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-1">
           <h1 className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
             GnáMail
           </h1>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={syncing}
+              title="Sync Now"
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {syncing ? "..." : "Sync"}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title="Settings"
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Settings
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-2 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onCompose}
+            disabled={accounts.length === 0}
+            className="flex-1 rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Compose (c)
+          </button>
           <button
             type="button"
             onClick={onOpenAddAccount}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            title="Add Account"
+            className="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
           >
-            + Add Account
+            +
           </button>
         </div>
-
-        <button
-          type="button"
-          onClick={onCompose}
-          disabled={accounts.length === 0}
-          className="mt-2.5 w-full rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          Compose (c)
-        </button>
 
         {accounts.length > 0 && (
           <div className="mt-2 space-y-1 text-[11px]">

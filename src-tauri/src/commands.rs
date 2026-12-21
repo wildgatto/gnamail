@@ -4,8 +4,11 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
+use crate::calendar::caldav;
 use crate::db::fts::{self, SearchResult};
-use crate::db::queries::{self, AccountRecord, AttachmentRecord, CachedMessage, FolderRecord};
+use crate::db::queries::{
+    self, AccountRecord, AttachmentRecord, CachedMessage, CalendarEventRecord, FolderRecord,
+};
 use crate::mail::auth_oauth;
 use crate::mail::pimalaya_client::{self, ImapCredentials};
 use crate::mail::sanitizer;
@@ -61,6 +64,7 @@ pub async fn add_imap_account(
     imap_port: u16,
     smtp_host: Option<String>,
     smtp_port: Option<u16>,
+    caldav_url: Option<String>,
     display_name: Option<String>,
 ) -> Result<AccountRecord, String> {
     let trimmed_email = email.trim().to_string();
@@ -76,6 +80,7 @@ pub async fn add_imap_account(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_smtp_host);
     let resolved_smtp_port = smtp_port.unwrap_or(default_smtp_port);
+    let resolved_caldav_url = caldav_url.map(|s| s.trim().to_string()).unwrap_or_default();
 
     let test_creds = ImapCredentials {
         email: trimmed_email.clone(),
@@ -92,7 +97,7 @@ pub async fn add_imap_account(
 
     let account = {
         let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-        let id = queries::upsert_account_with_smtp(
+        let id = queries::upsert_account_full(
             &conn,
             &trimmed_email,
             "imap",
@@ -100,6 +105,7 @@ pub async fn add_imap_account(
             imap_port,
             &resolved_smtp_host,
             resolved_smtp_port,
+            &resolved_caldav_url,
         )
         .map_err(|e| e.to_string())?;
         AccountRecord {
@@ -111,6 +117,8 @@ pub async fn add_imap_account(
             imap_port,
             smtp_host: resolved_smtp_host,
             smtp_port: resolved_smtp_port,
+            caldav_url: resolved_caldav_url,
+            signature: String::new(),
         }
     };
 
@@ -659,4 +667,145 @@ pub async fn load_older_messages(
     }
     queries::refresh_folder_counts(&conn, folder.id).map_err(|e| e.to_string())?;
     Ok(fetched)
+}
+
+#[tauri::command]
+pub fn list_calendar_events(
+    state: State<'_, DbState>,
+    start_utc: String,
+    end_utc: String,
+) -> Result<Vec<CalendarEventRecord>, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::list_calendar_events(&conn, &start_utc, &end_utc).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn sync_calendars(state: State<'_, DbState>) -> Result<usize, String> {
+    let db = Arc::clone(&state.0);
+    sync_worker::sync_calendars_once(&db).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn create_calendar_event(
+    state: State<'_, DbState>,
+    account_id: i64,
+    summary: String,
+    description: String,
+    location: String,
+    start_utc: String,
+    end_utc: String,
+    all_day: bool,
+) -> Result<CalendarEventRecord, String> {
+    let account = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| format!("Account {} not found", account_id))?
+    };
+
+    let imap_password = if account.provider == "imap" {
+        pimalaya_client::load_imap_password(&account.email).ok()
+    } else {
+        None
+    };
+    let google_token = if account.provider == "gmail" {
+        auth_oauth::ensure_valid_access_token()
+            .await
+            .ok()
+            .map(|(_, t)| t)
+    } else {
+        None
+    };
+
+    let db = Arc::clone(&state.0);
+    caldav::create_event_local_and_remote(
+        &account,
+        imap_password.as_deref(),
+        google_token.as_deref(),
+        &summary,
+        &description,
+        &location,
+        &start_utc,
+        &end_utc,
+        all_day,
+        &db,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn delete_calendar_event(state: State<'_, DbState>, event_id: i64) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    let deleted = queries::delete_calendar_event(&conn, event_id).map_err(|e| e.to_string())?;
+    Ok(deleted > 0)
+}
+
+#[tauri::command]
+pub fn list_contacts(
+    state: State<'_, DbState>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<queries::ContactRecord>, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::list_contacts(&conn, query.as_deref(), limit.unwrap_or(200))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_contact(
+    state: State<'_, DbState>,
+    email: String,
+    display_name: String,
+    phone: String,
+    organization: String,
+) -> Result<queries::ContactRecord, String> {
+    let trimmed = email.trim();
+    if trimmed.is_empty() || !trimmed.contains('@') {
+        return Err("Please enter a valid email address.".to_string());
+    }
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::upsert_contact(
+        &conn,
+        None,
+        trimmed,
+        &display_name,
+        &phone,
+        &organization,
+        "manual",
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_contact(state: State<'_, DbState>, contact_id: i64) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    let deleted = queries::delete_contact(&conn, contact_id).map_err(|e| e.to_string())?;
+    Ok(deleted > 0)
+}
+
+#[tauri::command]
+pub fn update_account_settings(
+    state: State<'_, DbState>,
+    account_id: i64,
+    display_name: String,
+    smtp_host: String,
+    smtp_port: u16,
+    caldav_url: String,
+    signature: String,
+) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    let updated = queries::update_account_settings(
+        &conn,
+        account_id,
+        &display_name,
+        &smtp_host,
+        smtp_port,
+        &caldav_url,
+        &signature,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(updated > 0)
 }

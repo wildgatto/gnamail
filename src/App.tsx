@@ -14,14 +14,38 @@ import {
 } from "./components/MessageList/MessageList";
 import { ReadingPane } from "./components/ReadingPane/ReadingPane";
 import { Composer, type ComposerDraft } from "./components/Composer/Composer";
+import { CalendarView } from "./components/CalendarView/CalendarView";
+import { ContactsView } from "./components/ContactsView/ContactsView";
+import {
+  SettingsModal,
+  type ThemeMode,
+} from "./components/Settings/SettingsModal";
 
 const PAGE_LIMIT = 50;
 
 const IMAP_PRESETS = [
-  { id: "custom", label: "Custom IMAP", host: "", port: 993 },
-  { id: "purelymail", label: "Purelymail", host: "imap.purelymail.com", port: 993 },
-  { id: "fastmail", label: "Fastmail", host: "imap.fastmail.com", port: 993 },
-  { id: "icloud", label: "iCloud Mail", host: "imap.mail.me.com", port: 993 },
+  { id: "custom", label: "Custom IMAP", host: "", port: 993, caldavUrl: "" },
+  {
+    id: "purelymail",
+    label: "Purelymail",
+    host: "imap.purelymail.com",
+    port: 993,
+    caldavUrl: "https://purelymail.com/dav/",
+  },
+  {
+    id: "fastmail",
+    label: "Fastmail",
+    host: "imap.fastmail.com",
+    port: 993,
+    caldavUrl: "https://caldav.fastmail.com/dav/",
+  },
+  {
+    id: "icloud",
+    label: "iCloud Mail",
+    host: "imap.mail.me.com",
+    port: 993,
+    caldavUrl: "https://caldav.icloud.com/",
+  },
 ] as const;
 
 export function App() {
@@ -34,6 +58,7 @@ export function App() {
   const [imapPassword, setImapPassword] = useState<string>("");
   const [imapHost, setImapHost] = useState<string>("");
   const [imapPort, setImapPort] = useState<number>(993);
+  const [caldavUrl, setCaldavUrl] = useState<string>("");
   const [addSaving, setAddSaving] = useState<boolean>(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [folders, setFolders] = useState<FolderRecord[]>([]);
@@ -49,7 +74,25 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [composerDraft, setComposerDraft] = useState<ComposerDraft | null>(null);
+  const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [syncing, setSyncing] = useState<boolean>(false);
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = window.localStorage.getItem("gnamail.theme");
+    return saved === "light" || saved === "dark" || saved === "system"
+      ? saved
+      : "system";
+  });
   const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+
+  useEffect(() => {
+    window.localStorage.setItem("gnamail.theme", theme);
+    const root = document.documentElement;
+    const prefersDark =
+      window.matchMedia &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const isDark = theme === "dark" || (theme === "system" && prefersDark);
+    root.classList.toggle("dark", isDark);
+  }, [theme]);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(window.localStorage.getItem("gnamail.sidebarWidth"));
     return Number.isFinite(saved) && saved >= 160 && saved <= 380 ? saved : 220;
@@ -177,6 +220,7 @@ export function App() {
     if (preset && preset.id !== "custom") {
       setImapHost(preset.host);
       setImapPort(preset.port);
+      setCaldavUrl(preset.caldavUrl);
     }
   };
 
@@ -195,6 +239,7 @@ export function App() {
           password: imapPassword,
           imapHost: imapHost.trim(),
           imapPort: Number(imapPort) || 993,
+          caldavUrl: caldavUrl.trim() || null,
           displayName: null,
         });
         setShowAddModal(false);
@@ -214,6 +259,7 @@ export function App() {
       imapPassword,
       imapHost,
       imapPort,
+      caldavUrl,
       selectedFolder,
       debouncedQuery,
       loadAccounts,
@@ -363,13 +409,14 @@ export function App() {
       setShowAddModal(true);
       return;
     }
+    const sig = defaultAccount.signature?.trim();
     setComposerDraft({
       accountId: defaultAccount.id,
       to: "",
       cc: "",
       bcc: "",
       subject: "",
-      bodyText: "",
+      bodyText: sig ? `\n\n--\n${sig}` : "",
       modeLabel: "New Message",
     });
   }, [accounts]);
@@ -384,8 +431,11 @@ export function App() {
           : accounts[0]?.id;
       if (!acctId) return;
 
+      const acct = accounts.find((a) => a.id === acctId);
+      const sig = acct?.signature?.trim();
+      const sigBlock = sig ? `\n\n--\n${sig}` : "";
       const baseSubject = selectedMessage.subject || "";
-      const quoted = `\n\n--- On ${selectedMessage.date_utc}, ${selectedMessage.from_addr} wrote: ---\n${selectedMessage.snippet ? `> ${selectedMessage.snippet}` : ""}`;
+      const quoted = `${sigBlock}\n\n--- On ${selectedMessage.date_utc}, ${selectedMessage.from_addr} wrote: ---\n${selectedMessage.snippet ? `> ${selectedMessage.snippet}` : ""}`;
 
       if (mode === "forward") {
         const subject = baseSubject.toLowerCase().startsWith("fwd:")
@@ -525,6 +575,18 @@ export function App() {
             setAddError(null);
             setShowAddModal(true);
           }}
+          onOpenSettings={() => setShowSettings(true)}
+          onSyncNow={() => {
+            setSyncing(true);
+            invoke("trigger_sync")
+              .then(async () => {
+                await loadFolders();
+                showToast("Sync complete");
+              })
+              .catch((err) => setError(String(err)))
+              .finally(() => setSyncing(false));
+          }}
+          syncing={syncing}
           onCompose={openComposer}
         />
 
@@ -604,12 +666,27 @@ export function App() {
               onToast={showToast}
             />
           </>
+        ) : activeSection === "calendar" ? (
+          <CalendarView accounts={accounts} onToast={showToast} />
         ) : (
-          <div className="flex items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-900 dark:text-slate-400">
-            {activeSection === "calendar"
-              ? "Calendar view (Week 3 — CalDAV / iCalendar)"
-              : "Contacts view (upcoming)"}
-          </div>
+          <ContactsView
+            onToast={showToast}
+            onSendEmail={(email) => {
+              if (accounts.length === 0) {
+                showToast("Add an account first to send email");
+                return;
+              }
+              setComposerDraft({
+                accountId: accounts[0].id,
+                to: email,
+                cc: "",
+                bcc: "",
+                subject: "",
+                bodyText: "",
+                modeLabel: "New Message",
+              });
+            }}
+          />
         )}
       </div>
 
@@ -623,6 +700,20 @@ export function App() {
             showToast("Message sent");
             void loadFolders();
           }}
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          accounts={accounts}
+          theme={theme}
+          onChangeTheme={setTheme}
+          onClose={() => setShowSettings(false)}
+          onAccountsChanged={async () => {
+            await loadAccounts();
+            await loadFolders();
+          }}
+          onToast={showToast}
         />
       )}
 
@@ -731,6 +822,17 @@ export function App() {
                     value={imapPassword}
                     onChange={(e) => setImapPassword(e.target.value)}
                     placeholder="••••••••••••••••"
+                    className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </label>
+
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  CalDAV URL (optional)
+                  <input
+                    type="url"
+                    value={caldavUrl}
+                    onChange={(e) => setCaldavUrl(e.target.value)}
+                    placeholder="https://caldav.example.com/dav/"
                     className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </label>
