@@ -27,6 +27,8 @@ pub struct MessageBodyResponse {
     pub sanitized_html: Option<String>,
     pub body_text: String,
     pub blocked_remote_images: bool,
+    pub blocked_trackers: usize,
+    pub list_unsubscribe: Option<String>,
     pub attachments: Vec<AttachmentRecord>,
 }
 
@@ -331,13 +333,27 @@ pub async fn get_message_body(
         queries::list_message_attachments(&conn, message_id).map_err(|e| e.to_string())?
     };
 
-    let (sanitized_html, blocked_remote_images) = match record.body_html.as_deref() {
+    let (sanitized_html, blocked_remote_images, blocked_trackers) = match record.body_html.as_deref() {
         Some(raw_html) if !raw_html.trim().is_empty() => {
             let out = sanitizer::sanitize_email_html(raw_html, allow_remote_images);
-            (Some(out.html), out.blocked_remote_images)
+            (Some(out.html), out.blocked_remote_images, out.blocked_trackers)
         }
-        _ => (None, false),
+        _ => (None, false, 0usize),
     };
+
+    let list_unsubscribe: Option<String> = state
+        .0
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT list_unsubscribe FROM messages WHERE id = ?1",
+                rusqlite::params![message_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        });
 
     Ok(MessageBodyResponse {
         id: record.id,
@@ -348,6 +364,8 @@ pub async fn get_message_body(
         sanitized_html,
         body_text: record.body_text,
         blocked_remote_images,
+        blocked_trackers,
+        list_unsubscribe,
         attachments,
     })
 }
@@ -1074,4 +1092,276 @@ pub async fn delete_folder(
     let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
     queries::delete_folder_local(&conn, folder_id).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// =========================================================================
+// Tier 2 & Tier 3 Commands (Rules, Snooze, Schedule Send, CardDAV, AI, PGP, JMAP, MS Graph)
+// =========================================================================
+
+#[tauri::command]
+pub fn list_mail_rules(state: State<'_, DbState>) -> Result<Vec<queries::MailRuleRecord>, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::list_mail_rules(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn save_mail_rule(
+    state: State<'_, DbState>,
+    id: Option<i64>,
+    name: String,
+    field: String,
+    pattern: String,
+    action: String,
+    target_folder_id: Option<i64>,
+    enabled: bool,
+) -> Result<i64, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::save_mail_rule(&conn, id, &name, &field, &pattern, &action, target_folder_id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_mail_rule(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::delete_mail_rule(&conn, id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn snooze_message(
+    state: State<'_, DbState>,
+    message_id: i64,
+    wake_at_utc: String,
+    original_folder_id: i64,
+) -> Result<i64, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::snooze_message(&conn, message_id, &wake_at_utc, original_folder_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn schedule_send(
+    state: State<'_, DbState>,
+    account_id: i64,
+    payload_json: String,
+    send_at_utc: String,
+) -> Result<i64, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::schedule_send(&conn, account_id, &payload_json, &send_at_utc)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_scheduled_sends(
+    state: State<'_, DbState>,
+) -> Result<Vec<queries::ScheduledSendRecord>, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::list_scheduled_sends(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cancel_scheduled_send(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::cancel_scheduled_send(&conn, id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_account_carddav_url(state: State<'_, DbState>, account_id: i64) -> Result<String, String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::get_account_carddav_url(&conn, account_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_account_carddav_url(
+    state: State<'_, DbState>,
+    account_id: i64,
+    url: String,
+) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    queries::set_account_carddav_url(&conn, account_id, url.trim()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_contacts(
+    state: State<'_, DbState>,
+    account_id: i64,
+) -> Result<usize, String> {
+    let (account, carddav_url) = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let acct = queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| "Account not found.".to_string())?;
+        let url = queries::get_account_carddav_url(&conn, account_id).unwrap_or_default();
+        (acct, url)
+    };
+    if carddav_url.trim().is_empty() {
+        return Err("No CardDAV URL configured for this account.".into());
+    }
+    let password = pimalaya_client::load_imap_password(&account.email)
+        .map_err(|e| format!("No password in keyring for CardDAV: {}", e))?;
+    let vcards = crate::contacts::carddav::fetch_carddav_contacts(
+        &carddav_url,
+        &account.email,
+        &password,
+    )
+    .await?;
+    let mut synced = 0usize;
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    for vc in vcards {
+        if queries::upsert_contact(
+            &conn,
+            Some(account_id),
+            &vc.email,
+            &vc.fn_name,
+            &vc.tel,
+            &vc.org,
+            "carddav",
+        )
+        .is_ok()
+        {
+            synced += 1;
+        }
+    }
+    Ok(synced)
+}
+
+#[tauri::command]
+pub fn save_ai_api_key(api_key: String) -> Result<(), String> {
+    crate::ai::client::save_ai_api_key(&api_key)
+}
+
+#[tauri::command]
+pub async fn test_ai_connection(base_url: String, model: String) -> Result<String, String> {
+    let cfg = crate::ai::client::AiConfig { base_url, model };
+    crate::ai::client::chat_complete(&cfg, "Reply with OK.", "Ping").await
+}
+
+#[tauri::command]
+pub async fn ai_summarize_message(
+    base_url: String,
+    model: String,
+    body_text: String,
+) -> Result<String, String> {
+    let cfg = crate::ai::client::AiConfig { base_url, model };
+    crate::ai::client::chat_complete(
+        &cfg,
+        "Summarize the following email in 2-3 concise bullet points.",
+        &body_text,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn ai_draft_reply(
+    base_url: String,
+    model: String,
+    context_text: String,
+    instruction: String,
+) -> Result<String, String> {
+    let cfg = crate::ai::client::AiConfig { base_url, model };
+    let prompt = format!("Instruction: {}\n\nEmail context:\n{}", instruction, context_text);
+    crate::ai::client::chat_complete(
+        &cfg,
+        "Draft a clear, polite email reply. Output only the reply body.",
+        &prompt,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn check_pgp_available() -> crate::mail::pgp::PgpStatus {
+    crate::mail::pgp::detect_gpg()
+}
+
+#[tauri::command]
+pub fn verify_pgp_message(armored: String) -> Result<String, String> {
+    crate::mail::pgp::verify_pgp_message(&armored)
+}
+
+#[tauri::command]
+pub fn decrypt_pgp_message(armored: String) -> Result<String, String> {
+    crate::mail::pgp::decrypt_pgp_message(&armored)
+}
+
+#[tauri::command]
+pub async fn add_jmap_account(
+    state: State<'_, DbState>,
+    email: String,
+    base_url: String,
+    bearer_token: String,
+) -> Result<AccountRecord, String> {
+    let trimmed_email = email.trim().to_string();
+    let trimmed_url = base_url.trim().to_string();
+    if trimmed_email.is_empty() || trimmed_url.is_empty() || bearer_token.trim().is_empty() {
+        return Err("Email, JMAP server URL, and Bearer token are required.".into());
+    }
+    let session = crate::mail::jmap::discover_jmap_session(&trimmed_url, &bearer_token).await?;
+    crate::mail::jmap::save_jmap_token(&trimmed_email, &bearer_token)?;
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    let id = queries::upsert_account_full(
+        &conn,
+        &trimmed_email,
+        "jmap",
+        &session.api_url,
+        443,
+        "",
+        443,
+        "",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(AccountRecord {
+        id,
+        email: trimmed_email,
+        provider: "jmap".into(),
+        display_name: String::new(),
+        imap_host: session.api_url,
+        imap_port: 443,
+        smtp_host: String::new(),
+        smtp_port: 443,
+        caldav_url: String::new(),
+        signature: String::new(),
+    })
+}
+
+#[tauri::command]
+pub async fn add_ms_graph_account(
+    state: State<'_, DbState>,
+    email: String,
+    access_token: String,
+) -> Result<AccountRecord, String> {
+    let trimmed_email = email.trim().to_string();
+    if trimmed_email.is_empty() || access_token.trim().is_empty() {
+        return Err("Email and Microsoft Graph access token are required.".into());
+    }
+    let _folders = crate::mail::ms_graph::list_mail_folders(&access_token).await?;
+    crate::mail::ms_graph::save_msgraph_token(&trimmed_email, &access_token)?;
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    let id = queries::upsert_account_full(
+        &conn,
+        &trimmed_email,
+        "msgraph",
+        crate::mail::ms_graph::GRAPH_BASE_URL,
+        443,
+        "",
+        443,
+        "",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(AccountRecord {
+        id,
+        email: trimmed_email,
+        provider: "msgraph".into(),
+        display_name: String::new(),
+        imap_host: crate::mail::ms_graph::GRAPH_BASE_URL.into(),
+        imap_port: 443,
+        smtp_host: String::new(),
+        smtp_port: 443,
+        caldav_url: String::new(),
+        signature: String::new(),
+    })
 }

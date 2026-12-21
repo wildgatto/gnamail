@@ -96,7 +96,27 @@ export interface MessageBodyResponse {
   sanitized_html: string | null;
   body_text: string;
   blocked_remote_images: boolean;
+  blocked_trackers?: number;
+  list_unsubscribe?: string | null;
   attachments: AttachmentRecord[];
+}
+
+export interface MailRuleRecord {
+  id: number;
+  name: string;
+  field: string;
+  pattern: string;
+  action: string;
+  target_folder_id: number | null;
+  enabled: boolean;
+}
+
+export interface ScheduledSendRecord {
+  id: number;
+  account_id: number;
+  payload_json: string;
+  send_at_utc: string;
+  status: string;
 }
 
 export interface CalendarEventRecord {

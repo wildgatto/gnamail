@@ -1294,6 +1294,202 @@ pub fn delete_calendar_event(conn: &Connection, event_id: i64) -> Result<usize> 
     )
 }
 
+// --- Mail Rules ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailRuleRecord {
+    pub id: i64,
+    pub name: String,
+    pub field: String,
+    pub pattern: String,
+    pub action: String,
+    pub target_folder_id: Option<i64>,
+    pub enabled: bool,
+}
+
+pub fn list_mail_rules(conn: &Connection) -> Result<Vec<MailRuleRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, field, pattern, action, target_folder_id, enabled FROM mail_rules ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(MailRuleRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            field: row.get(2)?,
+            pattern: row.get(3)?,
+            action: row.get(4)?,
+            target_folder_id: row.get(5)?,
+            enabled: row.get::<_, i64>(6)? != 0,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn save_mail_rule(
+    conn: &Connection,
+    id: Option<i64>,
+    name: &str,
+    field: &str,
+    pattern: &str,
+    action: &str,
+    target_folder_id: Option<i64>,
+    enabled: bool,
+) -> Result<i64> {
+    if let Some(rule_id) = id {
+        conn.execute(
+            "UPDATE mail_rules SET name=?1, field=?2, pattern=?3, action=?4, target_folder_id=?5, enabled=?6 WHERE id=?7",
+            params![name, field, pattern, action, target_folder_id, if enabled { 1 } else { 0 }, rule_id],
+        )?;
+        Ok(rule_id)
+    } else {
+        conn.execute(
+            "INSERT INTO mail_rules (name, field, pattern, action, target_folder_id, enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![name, field, pattern, action, target_folder_id, if enabled { 1 } else { 0 }],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+}
+
+pub fn delete_mail_rule(conn: &Connection, id: i64) -> Result<usize> {
+    conn.execute("DELETE FROM mail_rules WHERE id = ?1", params![id])
+}
+
+// --- Snoozed Messages ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnoozedMessageRecord {
+    pub id: i64,
+    pub message_id: i64,
+    pub wake_at_utc: String,
+    pub original_folder_id: i64,
+}
+
+pub fn snooze_message(
+    conn: &Connection,
+    message_id: i64,
+    wake_at_utc: &str,
+    original_folder_id: i64,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO snoozed_messages (message_id, wake_at_utc, original_folder_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT(message_id) DO UPDATE SET wake_at_utc = excluded.wake_at_utc, original_folder_id = excluded.original_folder_id",
+        params![message_id, wake_at_utc, original_folder_id],
+    )?;
+    conn.execute(
+        "UPDATE messages SET is_read = 1 WHERE id = ?1",
+        params![message_id],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn get_due_snoozes(conn: &Connection, now_utc: &str) -> Result<Vec<SnoozedMessageRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, message_id, wake_at_utc, original_folder_id FROM snoozed_messages WHERE wake_at_utc <= ?1",
+    )?;
+    let rows = stmt.query_map(params![now_utc], |row| {
+        Ok(SnoozedMessageRecord {
+            id: row.get(0)?,
+            message_id: row.get(1)?,
+            wake_at_utc: row.get(2)?,
+            original_folder_id: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn delete_snooze(conn: &Connection, id: i64) -> Result<usize> {
+    conn.execute("DELETE FROM snoozed_messages WHERE id = ?1", params![id])
+}
+
+// --- Scheduled Sends ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledSendRecord {
+    pub id: i64,
+    pub account_id: i64,
+    pub payload_json: String,
+    pub send_at_utc: String,
+    pub status: String,
+}
+
+pub fn schedule_send(
+    conn: &Connection,
+    account_id: i64,
+    payload_json: &str,
+    send_at_utc: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO scheduled_sends (account_id, payload_json, send_at_utc, status) VALUES (?1, ?2, ?3, 'pending')",
+        params![account_id, payload_json, send_at_utc],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn list_scheduled_sends(conn: &Connection) -> Result<Vec<ScheduledSendRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, account_id, payload_json, send_at_utc, status FROM scheduled_sends WHERE status = 'pending' ORDER BY send_at_utc ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ScheduledSendRecord {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            payload_json: row.get(2)?,
+            send_at_utc: row.get(3)?,
+            status: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn get_due_scheduled_sends(conn: &Connection, now_utc: &str) -> Result<Vec<ScheduledSendRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, account_id, payload_json, send_at_utc, status FROM scheduled_sends WHERE status = 'pending' AND send_at_utc <= ?1 ORDER BY send_at_utc ASC",
+    )?;
+    let rows = stmt.query_map(params![now_utc], |row| {
+        Ok(ScheduledSendRecord {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            payload_json: row.get(2)?,
+            send_at_utc: row.get(3)?,
+            status: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn mark_scheduled_send_status(conn: &Connection, id: i64, status: &str) -> Result<usize> {
+    conn.execute(
+        "UPDATE scheduled_sends SET status = ?1 WHERE id = ?2",
+        params![status, id],
+    )
+}
+
+pub fn cancel_scheduled_send(conn: &Connection, id: i64) -> Result<usize> {
+    conn.execute(
+        "DELETE FROM scheduled_sends WHERE id = ?1 AND status = 'pending'",
+        params![id],
+    )
+}
+
+// --- CardDAV URL ---
+
+pub fn get_account_carddav_url(conn: &Connection, account_id: i64) -> Result<String> {
+    conn.query_row(
+        "SELECT carddav_url FROM accounts WHERE id = ?1",
+        params![account_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|o| o.unwrap_or_default())
+}
+
+pub fn set_account_carddav_url(conn: &Connection, account_id: i64, url: &str) -> Result<usize> {
+    conn.execute(
+        "UPDATE accounts SET carddav_url = ?1 WHERE id = ?2",
+        params![url, account_id],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -54,11 +54,24 @@ export function ReadingPane({
   const [body, setBody] = useState<MessageBodyResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [darkView, setDarkView] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("gnamail.darkMessageMode");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [aiSummary, setAiSummary] = useState<string | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [pgpResult, setPgpResult] = useState<string | null>(null);
 
   // Clear previous message body when switching messages
   useEffect(() => {
     setBody(null);
     setError(null);
+    setAiSummary(null);
+    setPgpResult(null);
   }, [message?.id]);
 
   useEffect(() => {
@@ -100,6 +113,79 @@ export function ReadingPane({
       body?.body_text ?? ""
     )}</pre>`;
 
+  const aiEnabled = (() => {
+    try {
+      return localStorage.getItem("gnamail.aiEnabled") === "true";
+    } catch {
+      return false;
+    }
+  })();
+
+  const handleSummarize = async () => {
+    if (!body) return;
+    setAiLoading(true);
+    try {
+      const baseUrl = localStorage.getItem("gnamail.aiBaseUrl") || "http://localhost:11434";
+      const model = localStorage.getItem("gnamail.aiModel") || "llama3.2";
+      const summary = await invoke<string>("ai_summarize_message", {
+        baseUrl,
+        model,
+        bodyText: body.body_text || body.subject,
+      });
+      setAiSummary(summary);
+    } catch (err) {
+      onToast?.(`AI summarize failed: ${String(err)}`);
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleSnoozeTomorrow = async () => {
+    if (!message) return;
+    const wake = new Date();
+    wake.setDate(wake.getDate() + 1);
+    wake.setHours(9, 0, 0, 0);
+    try {
+      await invoke("snooze_message", {
+        messageId: message.id,
+        wakeAtUtc: wake.toISOString(),
+        originalFolderId: message.folder_id,
+      });
+      onToast?.("Message snoozed until tomorrow 9:00 AM.");
+    } catch (err) {
+      onToast?.(`Snooze failed: ${String(err)}`);
+    }
+  };
+
+  const handleUnsubscribe = async () => {
+    const raw = body?.list_unsubscribe?.trim();
+    if (!raw) return;
+    const urlMatch = raw.match(/https?:\/\/[^>,\s]+/i);
+    if (urlMatch) {
+      try {
+        await invoke("open_external_link", { url: urlMatch[0] });
+      } catch (err) {
+        onToast?.(`Failed to open unsubscribe link: ${String(err)}`);
+      }
+    } else {
+      onToast?.(`Unsubscribe header: ${raw}`);
+    }
+  };
+
+  const isPgpSigned = Boolean(body?.body_text?.includes("-----BEGIN PGP SIGNED MESSAGE-----"));
+  const isPgpEncrypted = Boolean(body?.body_text?.includes("-----BEGIN PGP MESSAGE-----"));
+
+  const handlePgpAction = async () => {
+    if (!body?.body_text) return;
+    try {
+      const cmd = isPgpEncrypted ? "decrypt_pgp_message" : "verify_pgp_message";
+      const res = await invoke<string>(cmd, { armored: body.body_text });
+      setPgpResult(res);
+    } catch (err) {
+      setPgpResult(`PGP error: ${String(err)}`);
+    }
+  };
+
   const srcDoc = `<!doctype html>
 <html>
   <head>
@@ -110,16 +196,12 @@ export function ReadingPane({
         font-size: 14px;
         line-height: 1.5;
         margin: 16px;
-        color: #1e293b;
-        background: #ffffff;
+        color: ${darkView ? "#e2e8f0" : "#1e293b"};
+        background: ${darkView ? "#0f172a" : "#ffffff"};
         word-break: break-word;
       }
       img { max-width: 100%; height: auto; }
-      a { color: #2563eb; }
-      @media (prefers-color-scheme: dark) {
-        body { color: #e2e8f0; background: #0f172a; }
-        a { color: #60a5fa; }
-      }
+      a { color: ${darkView ? "#60a5fa" : "#2563eb"}; }
     </style>
   </head>
   <body>${innerHtml}</body>
@@ -170,6 +252,41 @@ export function ReadingPane({
             </button>
             <button
               type="button"
+              onClick={handleSnoozeTomorrow}
+              title="Snooze until tomorrow 9 AM"
+              className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Snooze
+            </button>
+            <button
+              type="button"
+              onClick={() => setDarkView((v) => !v)}
+              title="Toggle light/dark reading view"
+              className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {darkView ? "Light" : "Dark"}
+            </button>
+            {aiEnabled && body && (
+              <button
+                type="button"
+                disabled={aiLoading}
+                onClick={handleSummarize}
+                className="rounded border border-indigo-300 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-700 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
+              >
+                {aiLoading ? "Summarizing…" : "Summarize"}
+              </button>
+            )}
+            {body?.list_unsubscribe && (
+              <button
+                type="button"
+                onClick={handleUnsubscribe}
+                className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Unsubscribe
+              </button>
+            )}
+            <button
+              type="button"
               onClick={onDelete}
               className="rounded border border-red-200 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950"
             >
@@ -182,9 +299,51 @@ export function ReadingPane({
             {body?.from_addr || message.from_addr}
             {body?.to_addr ? ` → ${body.to_addr}` : ""}
           </span>
-          <span>{message.date_utc}</span>
+          <div className="flex items-center gap-2">
+            {(body?.blocked_trackers ?? 0) > 0 && (
+              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                🛡 {body?.blocked_trackers} tracker{body?.blocked_trackers === 1 ? "" : "s"} blocked
+              </span>
+            )}
+            <span>{message.date_utc}</span>
+          </div>
         </div>
       </header>
+
+      {(isPgpSigned || isPgpEncrypted) && (
+        <div className="flex items-center justify-between gap-2 border-b border-sky-200 bg-sky-50 px-6 py-2 text-xs text-sky-900 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
+          <span>
+            {pgpResult
+              ? pgpResult
+              : isPgpEncrypted
+                ? "PGP-encrypted message detected."
+                : "PGP-signed message detected."}
+          </span>
+          <button
+            type="button"
+            onClick={handlePgpAction}
+            className="rounded border border-sky-400 px-2 py-0.5 text-[11px] font-medium hover:bg-sky-100 dark:border-sky-700 dark:hover:bg-sky-900/40"
+          >
+            {isPgpEncrypted ? "Decrypt with GPG" : "Verify Signature"}
+          </button>
+        </div>
+      )}
+
+      {aiSummary && (
+        <div className="border-b border-indigo-200 bg-indigo-50 px-6 py-2.5 text-xs text-indigo-950 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200">
+          <div className="mb-1 flex items-center justify-between font-semibold">
+            <span>AI Summary</span>
+            <button
+              type="button"
+              onClick={() => setAiSummary(null)}
+              className="text-[11px] opacity-70 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          </div>
+          <div className="whitespace-pre-wrap">{aiSummary}</div>
+        </div>
+      )}
 
       {body?.blocked_remote_images && !allowRemoteImages && (
         <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-6 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">

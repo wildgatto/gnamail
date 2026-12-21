@@ -146,6 +146,11 @@
   - `src/components/Settings/SettingsModal.tsx`: added **Undo Send Delay** selector (`0s`, `5s`, `10s`, default `5s` in `localStorage`).
   - `src/App.tsx`: mounted `CommandPalette` toggled via `Ctrl/Cmd+K` with navigation, folder jump, Compose, Sync Now, Settings, and active message actions.
 - Latest verification: `cargo check`, `cargo test` (32 passed, 0 failed), and `npm run build` all pass.
+- Tier 2 & Tier 3 v0.2.0 wiring:
+  - `src-tauri/src/db/queries.rs`: added CRUD/query helpers for `mail_rules`, `snoozed_messages`, `scheduled_sends`, and `accounts.carddav_url`.
+  - `src-tauri/src/mail/sync_worker.rs`: evaluates enabled `mail_rules` on newly synced messages and runs `process_due_snoozes_and_scheduled_sends` (using SQLite UTC time and `smtp_client::send_email`).
+  - `src-tauri/src/commands.rs` & `lib.rs`: added `blocked_trackers` and `list_unsubscribe` to `MessageBodyResponse`, and exposed/registered `list_mail_rules`, `save_mail_rule`, `delete_mail_rule`, `snooze_message`, `schedule_send`, `list_scheduled_sends`, `cancel_scheduled_send`, `get_account_carddav_url`, `set_account_carddav_url`, `sync_contacts`, `save_ai_api_key`, `test_ai_connection`, `ai_summarize_message`, `ai_draft_reply`, `check_pgp_available`, `verify_pgp_message`, `decrypt_pgp_message`, `add_jmap_account`, and `add_ms_graph_account`.
+  - `src/types/mail.ts` & `src/components/ReadingPane/ReadingPane.tsx`: added tracker shield badge, Unsubscribe button, Light/Dark reading view toggle, Snooze tomorrow button, PGP verify/decrypt banner, and AI Summarize button (shown when `gnamail.aiEnabled` is enabled).
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 
 ## Google Cloud Console Setup (Gmail OAuth2 Local Testing)
