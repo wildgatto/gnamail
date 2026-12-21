@@ -1,5 +1,7 @@
+pub mod ai;
 pub mod calendar;
 pub mod commands;
+pub mod contacts;
 pub mod db;
 pub mod mail;
 

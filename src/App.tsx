@@ -64,6 +64,9 @@ export function App() {
     useState<boolean>(false);
   const [gmailClientId, setGmailClientId] = useState<string>("");
   const [gmailClientSecret, setGmailClientSecret] = useState<string>("");
+  const [gmailAppEmail, setGmailAppEmail] = useState<string>("");
+  const [gmailAppPassword, setGmailAppPassword] = useState<string>("");
+  const [showAdvancedOAuth, setShowAdvancedOAuth] = useState<boolean>(false);
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
   const [addMode, setAddMode] = useState<"imap" | "gmail">("imap");
   const [presetId, setPresetId] = useState<string>("custom");
@@ -297,6 +300,51 @@ export function App() {
       imapHost,
       imapPort,
       caldavUrl,
+      selectedFolder,
+      debouncedQuery,
+      loadAccounts,
+      loadFolders,
+      loadMessagesForSelection,
+    ]
+  );
+
+  const handleConnectGmailAppPassword = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      const email = gmailAppEmail.trim();
+      const cleanedPassword = gmailAppPassword.replace(/\s+/g, "");
+      if (!email || !cleanedPassword) {
+        setAddError("Gmail address and 16-character App Password are required.");
+        return;
+      }
+      setAddSaving(true);
+      setAddError(null);
+      try {
+        const acct = await invoke<AccountRecord>("add_imap_account", {
+          email,
+          password: cleanedPassword,
+          imapHost: "imap.gmail.com",
+          imapPort: 993,
+          smtpHost: "smtp.gmail.com",
+          smtpPort: 465,
+          caldavUrl: `https://apidata.googleusercontent.com/caldav/v2/${encodeURIComponent(email)}/events`,
+          displayName: null,
+        });
+        setShowAddModal(false);
+        setGmailAppPassword("");
+        showToast(`Connected ${acct.email}`);
+        await loadAccounts();
+        const latest = await loadFolders();
+        await loadMessagesForSelection(selectedFolder, latest, debouncedQuery);
+      } catch (err) {
+        setAddError(String(err));
+      } finally {
+        setAddSaving(false);
+      }
+    },
+    [
+      gmailAppEmail,
+      gmailAppPassword,
       selectedFolder,
       debouncedQuery,
       loadAccounts,
@@ -844,7 +892,7 @@ export function App() {
                     : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
                 }`}
               >
-                Gmail (OAuth2)
+                Gmail
               </button>
             </div>
 
@@ -950,70 +998,145 @@ export function App() {
               </form>
             ) : (
               <div className="mt-3 space-y-3 text-xs text-slate-600 dark:text-slate-300">
-                <p>
-                  Sign in with Google via OAuth2 + PKCE. Credentials and tokens are
-                  stored securely in your OS keyring (<code>gnamail.gmail</code>).
-                </p>
-
-                {gmailOAuthConfigured && !showGmailOAuthFields ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowGmailOAuthFields(true)}
-                    className="text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400"
-                  >
-                    Update Google OAuth Client ID / Secret
-                  </button>
-                ) : (
-                  <div className="space-y-2 rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-950/60">
-                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                      Google OAuth Client ID
-                      <input
-                        type="text"
-                        value={gmailClientId}
-                        onChange={(e) => setGmailClientId(e.target.value)}
-                        placeholder="123456789-abc.apps.googleusercontent.com"
-                        className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                      />
-                    </label>
-                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                      Client Secret (optional)
-                      <input
-                        type="password"
-                        value={gmailClientSecret}
-                        onChange={(e) => setGmailClientSecret(e.target.value)}
-                        placeholder="Leave blank for public Desktop apps"
-                        className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                      />
-                    </label>
-                    {gmailOAuthConfigured && (
-                      <button
-                        type="button"
-                        onClick={() => setShowGmailOAuthFields(false)}
-                        className="text-[11px] text-slate-500 hover:underline"
-                      >
-                        Hide
-                      </button>
-                    )}
+                <form onSubmit={handleConnectGmailAppPassword} className="space-y-2.5">
+                  <div className="rounded border border-blue-200 bg-blue-50/70 p-2.5 text-[11px] leading-relaxed text-slate-700 dark:border-blue-900/60 dark:bg-blue-950/30 dark:text-slate-300">
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      Step 1: Create a Google App Password
+                    </p>
+                    <p className="mt-1">
+                      1. Sign in to Google App Passwords in your browser &rarr; 2. Name it{" "}
+                      <strong>GnáMail</strong> &rarr; 3. Paste the 16-character password below.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        invoke("open_external_link", {
+                          url: "https://myaccount.google.com/apppasswords",
+                        }).catch((err) => setAddError(String(err)));
+                      }}
+                      className="mt-2 inline-flex items-center rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
+                    >
+                      Open Google App Passwords
+                    </button>
                   </div>
-                )}
 
-                <div className="flex justify-end gap-2 pt-1">
+                  <p className="pt-0.5 text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                    Step 2: Enter your Gmail &amp; App Password
+                  </p>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Gmail address
+                    <input
+                      type="email"
+                      required
+                      value={gmailAppEmail}
+                      onChange={(e) => setGmailAppEmail(e.target.value)}
+                      placeholder="you@gmail.com"
+                      className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    16-character App Password
+                    <input
+                      type="password"
+                      required
+                      value={gmailAppPassword}
+                      onChange={(e) => setGmailAppPassword(e.target.value)}
+                      placeholder="abcd efgh ijkl mnop"
+                      className="mt-1 w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </label>
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={addSaving}
+                      onClick={() => setShowAddModal(false)}
+                      className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={addSaving}
+                      className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      {addSaving ? "Verifying..." : "Connect Gmail"}
+                    </button>
+                  </div>
+                </form>
+
+                <div className="border-t border-slate-200 pt-2 dark:border-slate-700">
                   <button
                     type="button"
-                    disabled={gmailConnecting}
-                    onClick={() => setShowAddModal(false)}
-                    className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    onClick={() => setShowAdvancedOAuth((v) => !v)}
+                    className="text-[11px] text-slate-500 hover:text-blue-600 hover:underline dark:text-slate-400 dark:hover:text-blue-400"
                   >
-                    Cancel
+                    {showAdvancedOAuth
+                      ? "Hide Advanced: Google OAuth2"
+                      : "Advanced: Use Google OAuth2 instead"}
                   </button>
-                  <button
-                    type="button"
-                    disabled={gmailConnecting}
-                    onClick={handleConnectGmail}
-                    className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-                  >
-                    {gmailConnecting ? "Waiting for browser..." : "Connect with Google"}
-                  </button>
+
+                  {showAdvancedOAuth && (
+                    <div className="mt-2 space-y-2 rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-950/60">
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                        Sign in with Google via OAuth2 + PKCE. Credentials and tokens are
+                        stored securely in your OS keyring (<code>gnamail.gmail</code>).
+                      </p>
+
+                      {gmailOAuthConfigured && !showGmailOAuthFields ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowGmailOAuthFields(true)}
+                          className="text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          Update Google OAuth Client ID / Secret
+                        </button>
+                      ) : (
+                        <div className="space-y-2">
+                          <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                            Google OAuth Client ID
+                            <input
+                              type="text"
+                              value={gmailClientId}
+                              onChange={(e) => setGmailClientId(e.target.value)}
+                              placeholder="123456789-abc.apps.googleusercontent.com"
+                              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                            />
+                          </label>
+                          <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                            Client Secret (optional)
+                            <input
+                              type="password"
+                              value={gmailClientSecret}
+                              onChange={(e) => setGmailClientSecret(e.target.value)}
+                              placeholder="Leave blank for public Desktop apps"
+                              className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                            />
+                          </label>
+                          {gmailOAuthConfigured && (
+                            <button
+                              type="button"
+                              onClick={() => setShowGmailOAuthFields(false)}
+                              className="text-[11px] text-slate-500 hover:underline"
+                            >
+                              Hide
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex justify-end pt-1">
+                        <button
+                          type="button"
+                          disabled={gmailConnecting}
+                          onClick={handleConnectGmail}
+                          className="rounded bg-slate-700 px-3 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-600 dark:hover:bg-slate-500"
+                        >
+                          {gmailConnecting ? "Waiting for browser..." : "Connect with Google"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

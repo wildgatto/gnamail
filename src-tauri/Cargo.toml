@@ -1,6 +1,6 @@
 [package]
 name = "gnamail"
-version = "0.1.0"
+version = "0.2.0"
 description = "Native Linux 3-pane email and calendar client"
 edition = "2021"
 

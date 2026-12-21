@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ammonia::Builder;
@@ -9,15 +9,38 @@ use serde::{Deserialize, Serialize};
 pub struct SanitizedHtml {
     pub html: String,
     pub blocked_remote_images: bool,
+    pub blocked_trackers: usize,
+}
+
+fn is_tracker_url(url_lower: &str) -> bool {
+    const TRACKER_PATTERNS: &[&str] = &[
+        "open.gif",
+        "pixel.gif",
+        "pixel.png",
+        "track.gif",
+        "track.png",
+        "beacon.gif",
+        "beacon.png",
+        "/wf/open",
+        "/track/open",
+        "list-manage.com/track/open",
+        "mailchimp.com/track/open",
+        "sendgrid.net/wf/open",
+        "hubspot.com/e2t/o/",
+    ];
+    TRACKER_PATTERNS.iter().any(|p| url_lower.contains(p))
 }
 
 /// Sanitize untrusted email HTML using `ammonia` with a strict allowlist.
 /// - Strips `script`, `iframe`, `object`, `embed`, `form`, and all event handlers.
-/// - Blocks remote `http://` / `https://` images and tracking pixels by default unless
+/// - Always strips common tracking pixels and increments `blocked_trackers`.
+/// - Blocks remote `http://` / `https://` images by default unless
 ///   `allow_remote_images` is true for the message.
 pub fn sanitize_email_html(raw_html: &str, allow_remote_images: bool) -> SanitizedHtml {
     let blocked = Arc::new(AtomicBool::new(false));
     let blocked_cb = Arc::clone(&blocked);
+    let trackers = Arc::new(AtomicUsize::new(0));
+    let trackers_cb = Arc::clone(&trackers);
 
     let mut clean_content_tags = HashSet::new();
     clean_content_tags.insert("script");
@@ -56,6 +79,10 @@ pub fn sanitize_email_html(raw_html: &str, allow_remote_images: bool) -> Sanitiz
                     };
                 }
                 let is_remote = lower.starts_with("http://") || lower.starts_with("https://");
+                if is_remote && is_tracker_url(&lower) {
+                    trackers_cb.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 if is_remote && !allow_remote_images {
                     blocked_cb.store(true, Ordering::Relaxed);
                     return None;
@@ -74,6 +101,7 @@ pub fn sanitize_email_html(raw_html: &str, allow_remote_images: bool) -> Sanitiz
     SanitizedHtml {
         html,
         blocked_remote_images: blocked.load(Ordering::Relaxed),
+        blocked_trackers: trackers.load(Ordering::Relaxed),
     }
 }
 
@@ -94,15 +122,24 @@ mod tests {
 
     #[test]
     fn blocks_remote_images_by_default_and_allows_when_flagged() {
-        let raw = r#"<p>Hi</p><img src="https://tracker.example.com/pixel.png" alt="px">"#;
+        let raw = r#"<p>Hi</p><img src="https://cdn.example.com/photo.jpg" alt="photo">"#;
 
         let blocked = sanitize_email_html(raw, false);
         assert!(blocked.blocked_remote_images);
-        assert!(!blocked.html.contains("tracker.example.com"));
+        assert!(!blocked.html.contains("cdn.example.com"));
 
         let allowed = sanitize_email_html(raw, true);
         assert!(!allowed.blocked_remote_images);
-        assert!(allowed.html.contains("tracker.example.com"));
+        assert!(allowed.html.contains("cdn.example.com"));
+    }
+
+    #[test]
+    fn strips_tracking_pixels_even_when_remote_images_allowed() {
+        let raw = r#"<p>Hi</p><img src="https://tracker.example.com/pixel.png" width="1" height="1"><img src="https://cdn.example.com/banner.png">"#;
+        let out = sanitize_email_html(raw, true);
+        assert_eq!(out.blocked_trackers, 1);
+        assert!(!out.html.contains("tracker.example.com/pixel.png"));
+        assert!(out.html.contains("cdn.example.com/banner.png"));
     }
 
     #[test]

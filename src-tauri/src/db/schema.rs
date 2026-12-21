@@ -129,6 +129,46 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             source       TEXT NOT NULL DEFAULT 'manual',
             created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         );
+
+        CREATE TABLE IF NOT EXISTS drafts (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            to_addr      TEXT NOT NULL DEFAULT '',
+            cc_addr      TEXT NOT NULL DEFAULT '',
+            bcc_addr     TEXT NOT NULL DEFAULT '',
+            subject      TEXT NOT NULL DEFAULT '',
+            body_text    TEXT NOT NULL DEFAULT '',
+            body_html    TEXT,
+            updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS mail_rules (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            name             TEXT NOT NULL,
+            field            TEXT NOT NULL DEFAULT 'from',
+            pattern          TEXT NOT NULL,
+            action           TEXT NOT NULL DEFAULT 'mark_read',
+            target_folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+            enabled          INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS snoozed_messages (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id         INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+            wake_at_utc        TEXT NOT NULL,
+            original_folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS scheduled_sends (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            payload_json TEXT NOT NULL,
+            send_at_utc  TEXT NOT NULL,
+            status       TEXT NOT NULL DEFAULT 'pending'
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_thread_id
+            ON messages(thread_id);
         "#,
     )?;
 
@@ -160,6 +200,21 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             "ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT ''",
             [],
         )?;
+    }
+    if !cols.iter().any(|c| c == "carddav_url") {
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN carddav_url TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    // Idempotent migrations for messages columns.
+    let mut msg_stmt = conn.prepare("PRAGMA table_info(messages);")?;
+    let msg_cols: Vec<String> = msg_stmt
+        .query_map([], |row| row.get(1))?
+        .collect::<Result<Vec<_>>>()?;
+    if !msg_cols.iter().any(|c| c == "list_unsubscribe") {
+        conn.execute("ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT", [])?;
     }
 
     // Idempotent migrations for calendar_events columns.

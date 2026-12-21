@@ -1,6 +1,6 @@
 # Maintainer: wildgatto
 pkgname=gnamail
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Native 3-pane email and calendar client built with Tauri 2, Rust, and React"
 arch=('x86_64' 'aarch64')

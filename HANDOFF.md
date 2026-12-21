@@ -119,12 +119,26 @@
   - `src-tauri/src/calendar/caldav.rs`: `create_event_local_and_remote` now POSTs to Google Calendar first and uses the returned JSON `id` (and `etag`) as the local SQLite `uid` (falling back to `gnamail-<ts>@local` if offline), preventing duplicate events on sync.
   - `src/App.tsx`: `ContactsView`'s `onSendEmail` handler now appends the default account's signature (`\n\n--\n${sig}`).
   - `src-tauri/src/lib.rs`: added `.show_menu_on_left_click(false)` on `TrayIconBuilder` so left-click toggles the window and right-click opens the tray menu.
-- Fedora desktop testing usability upgrades:
+- Fedora desktop testing usability upgrades (v0.1.1):
   - **Gmail Account Setup (in-app OAuth2 config + App Password preset):** `src-tauri/src/mail/auth_oauth.rs` resolves Client ID/Secret from (1) OS keyring `gnamail.gmail` (`oauth_client_id`, `oauth_client_secret`), (2) runtime env vars, (3) compile-time `option_env!`. Added `has_gmail_oauth_config` and `save_gmail_oauth_config` IPC commands. Added inline OAuth2 Client ID/Secret inputs in the Add Account modal (`Gmail (OAuth2)` tab) and a `Gmail (App Password)` preset (`imap.gmail.com:993`) in `IMAP_PRESETS`.
   - **Permanent Trash Deletion & Empty Trash:** `src-tauri/src/db/queries.rs` (`move_message_to_role`) now sets `target_folder = None` when deleting from a `trash` folder so IMAP permanently expunges (`\Deleted` + `EXPUNGE`). Added `empty_folder_on_session` and `empty_trash(folder_id)` command. Added **Empty Trash** button with inline confirmation in `MessageList.tsx` and labeled the `ReadingPane.tsx` delete button **Delete Forever** in Trash.
   - **Always Load Remote Images:** added `alwaysLoadRemoteImages` toggle in `SettingsModal.tsx` (persisted in `localStorage` under `gnamail.alwaysLoadRemoteImages`), passed into `ReadingPane.tsx`, and added an **Always allow** shortcut button right next to **Load remote images** on the blocked-images banner.
   - **Feature-Rich HTML + Plain-Text Composer:** upgraded `Composer.tsx` to a `contentEditable` rich-text editor with **Rich Text / Plain Text** toggle, formatting toolbar (Bold, Italic, Underline, Strikethrough, Heading, Normal, Bulleted List, Numbered List, Blockquote, Insert Link, Code block, Clear Formatting), keyboard shortcuts (`Ctrl/Cmd+B/I/U`, `Ctrl/Cmd+Enter` to send), drag-and-drop attachments, and formatted file sizes. Updated `smtp_client.rs` & `commands.rs` (`send_message`) to accept `body_html`, sanitize with `ammonia`, and build `MultiPart::alternative()` (inside `MultiPart::mixed()` when attachments are present).
-- Latest verification: `cargo check`, `cargo test` (24 passed, 0 failed), and `npm ci && npm run build` all pass.
+- **GnáMail v0.2.0 Foundations & Gmail Path B Wizard:**
+  - **Gmail Path B Browser Wizard (`src/App.tsx`):** default Gmail onboarding is now a 2-step Guided App Password Wizard with an **"Open Google App Passwords"** button (`open_external_link` to `https://myaccount.google.com/apppasswords`), automatic whitespace stripping on the 16-char password, and `caldavUrl` preset. Existing OAuth2 flow tucked under collapsible `"Advanced: Use Google OAuth2 instead"`.
+  - **Database Schema (`src-tauri/src/db/schema.rs`):** added `drafts`, `mail_rules`, `snoozed_messages`, `scheduled_sends` tables, `idx_messages_thread_id` index, and idempotent `accounts.carddav_url` and `messages.list_unsubscribe` column migrations.
+  - **New Backend Modules:**
+    - `src-tauri/src/mail/threading.rs` — `References`/`In-Reply-To`/subject normalization for `thread_id` (3 unit tests).
+    - `src-tauri/src/mail/rules.rs` — case-insensitive mail rules evaluator (1 unit test).
+    - `src-tauri/src/contacts/carddav.rs` — RFC 6350 vCard parser/formatter + CardDAV `REPORT`/`PUT` client (1 unit test).
+    - `src-tauri/src/ai/client.rs` — Ollama / OpenAI-compatible chat client with OS keyring `gnamail.ai` API key storage (1 unit test).
+    - `src-tauri/src/mail/pgp.rs` — system `gpg` CLI detection, verify, and decrypt helpers.
+    - `src-tauri/src/mail/jmap.rs` — pure-Rust `reqwest` JMAP discovery & request builders with OS keyring `gnamail.jmap` Bearer token (1 unit test).
+    - `src-tauri/src/mail/ms_graph.rs` — pure-Rust `reqwest` Microsoft Graph mail folders & sendMail client with OS keyring `gnamail.msgraph` token.
+  - **Tracker Pixel Shield (`src-tauri/src/mail/sanitizer.rs`):** strips common tracking pixels even when remote images are allowed and returns `blocked_trackers: usize` (1 unit test).
+  - **Command Palette (`src/components/CommandPalette/CommandPalette.tsx`):** fuzzy-searchable command palette component ready for `Ctrl/Cmd+K`.
+  - **Version bumped to `0.2.0`** in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `packaging/arch/PKGBUILD`.
+- Latest verification: `cargo check`, `cargo test` (32 passed, 0 failed), and `npm run build` all pass.
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 
 ## Google Cloud Console Setup (Gmail OAuth2 Local Testing)

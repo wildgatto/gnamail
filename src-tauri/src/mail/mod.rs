@@ -1,5 +1,10 @@
 pub mod auth_oauth;
+pub mod jmap;
+pub mod ms_graph;
+pub mod pgp;
 pub mod pimalaya_client;
+pub mod rules;
 pub mod sanitizer;
 pub mod smtp_client;
 pub mod sync_worker;
+pub mod threading;
