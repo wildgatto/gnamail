@@ -11,6 +11,8 @@ pub struct AccountRecord {
     pub display_name: String,
     pub imap_host: String,
     pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,9 +75,19 @@ pub struct AttachmentRecord {
     pub content_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncQueueJob {
+    pub id: i64,
+    pub account_id: i64,
+    pub action: String,
+    pub payload_json: String,
+    pub status: String,
+    pub retry_count: i64,
+}
+
 pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, email, provider, display_name, imap_host, imap_port FROM accounts ORDER BY id ASC",
+        "SELECT id, email, provider, display_name, imap_host, imap_port, smtp_host, smtp_port FROM accounts ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(AccountRecord {
@@ -85,6 +97,8 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountRecord>> {
             display_name: row.get(3)?,
             imap_host: row.get(4)?,
             imap_port: row.get::<_, i64>(5)? as u16,
+            smtp_host: row.get(6)?,
+            smtp_port: row.get::<_, i64>(7)? as u16,
         })
     })?;
     rows.collect()
@@ -94,6 +108,35 @@ pub fn delete_account(conn: &Connection, account_id: i64) -> Result<usize> {
     conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
 }
 
+pub fn upsert_account_with_smtp(
+    conn: &Connection,
+    email: &str,
+    provider: &str,
+    imap_host: &str,
+    imap_port: u16,
+    smtp_host: &str,
+    smtp_port: u16,
+) -> Result<i64> {
+    conn.execute(
+        r#"
+        INSERT INTO accounts (email, provider, imap_host, imap_port, smtp_host, smtp_port)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(email) DO UPDATE SET
+            provider = excluded.provider,
+            imap_host = excluded.imap_host,
+            imap_port = excluded.imap_port,
+            smtp_host = excluded.smtp_host,
+            smtp_port = excluded.smtp_port
+        "#,
+        params![email, provider, imap_host, imap_port, smtp_host, smtp_port],
+    )?;
+    conn.query_row(
+        "SELECT id FROM accounts WHERE email = ?1",
+        params![email],
+        |r| r.get(0),
+    )
+}
+
 pub fn upsert_account(
     conn: &Connection,
     email: &str,
@@ -101,22 +144,25 @@ pub fn upsert_account(
     imap_host: &str,
     imap_port: u16,
 ) -> Result<i64> {
-    conn.execute(
-        r#"
-        INSERT INTO accounts (email, provider, imap_host, imap_port)
-        VALUES (?1, ?2, ?3, ?4)
-        ON CONFLICT(email) DO UPDATE SET
-            provider = excluded.provider,
-            imap_host = excluded.imap_host,
-            imap_port = excluded.imap_port
-        "#,
-        params![email, provider, imap_host, imap_port],
-    )?;
+    let (smtp_host, smtp_port) = crate::mail::smtp_client::derive_default_smtp(provider, imap_host);
+    upsert_account_with_smtp(
+        conn,
+        email,
+        provider,
+        imap_host,
+        imap_port,
+        &smtp_host,
+        smtp_port,
+    )
+}
+
+pub fn get_sent_folder_name(conn: &Connection, account_id: i64) -> Result<Option<String>> {
     conn.query_row(
-        "SELECT id FROM accounts WHERE email = ?1",
-        params![email],
+        "SELECT name FROM folders WHERE account_id = ?1 AND role = 'sent' ORDER BY id ASC LIMIT 1",
+        params![account_id],
         |r| r.get(0),
     )
+    .optional()
 }
 
 pub fn upsert_folder(
@@ -509,6 +555,200 @@ pub fn list_message_attachments(
     rows.collect()
 }
 
+pub fn set_message_read(conn: &Connection, message_id: i64, is_read: bool) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let meta: Option<(i64, i64, String, u32)> = tx
+        .query_row(
+            r#"
+            SELECT m.account_id, m.folder_id, f.name, m.uid
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE m.id = ?1
+            "#,
+            params![message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u32)),
+        )
+        .optional()?;
+
+    let Some((account_id, folder_id, folder_name, uid)) = meta else {
+        return Ok(false);
+    };
+
+    tx.execute(
+        "UPDATE messages SET is_read = ?1 WHERE id = ?2",
+        params![if is_read { 1 } else { 0 }, message_id],
+    )?;
+    refresh_folder_counts(&tx, folder_id)?;
+
+    let action = if is_read { "read" } else { "unread" };
+    let payload = serde_json::json!({
+        "folder_name": folder_name,
+        "uid": uid,
+    })
+    .to_string();
+    tx.execute(
+        "INSERT INTO sync_queue (account_id, action, payload_json, status) VALUES (?1, ?2, ?3, 'pending')",
+        params![account_id, action, payload],
+    )?;
+
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn set_message_flagged(conn: &Connection, message_id: i64, is_flagged: bool) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let meta: Option<(i64, String, u32)> = tx
+        .query_row(
+            r#"
+            SELECT m.account_id, f.name, m.uid
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE m.id = ?1
+            "#,
+            params![message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32)),
+        )
+        .optional()?;
+
+    let Some((account_id, folder_name, uid)) = meta else {
+        return Ok(false);
+    };
+
+    tx.execute(
+        "UPDATE messages SET is_flagged = ?1 WHERE id = ?2",
+        params![if is_flagged { 1 } else { 0 }, message_id],
+    )?;
+
+    let action = if is_flagged { "flag" } else { "unflag" };
+    let payload = serde_json::json!({
+        "folder_name": folder_name,
+        "uid": uid,
+    })
+    .to_string();
+    tx.execute(
+        "INSERT INTO sync_queue (account_id, action, payload_json, status) VALUES (?1, ?2, ?3, 'pending')",
+        params![account_id, action, payload],
+    )?;
+
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn move_message_to_role(
+    conn: &Connection,
+    message_id: i64,
+    target_role: &str,
+) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let meta: Option<(i64, i64, String, u32, Option<String>, String)> = tx
+        .query_row(
+            r#"
+            SELECT m.account_id, m.folder_id, f.name, m.uid, m.message_id, a.provider
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            JOIN accounts a ON a.id = m.account_id
+            WHERE m.id = ?1
+            "#,
+            params![message_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? as u32,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((account_id, source_folder_id, source_folder, uid, message_id_hdr, provider)) = meta
+    else {
+        return Ok(false);
+    };
+
+    let target_folder: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT id, name FROM folders WHERE account_id = ?1 AND role = ?2 ORDER BY id ASC LIMIT 1",
+            params![account_id, target_role],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let target_folder_name = target_folder.as_ref().map(|(_, n)| n.clone());
+
+    tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+    refresh_folder_counts(&tx, source_folder_id)?;
+
+    let action = match target_role {
+        "archive" => "archive",
+        "trash" => "delete",
+        _ => "move",
+    };
+    let payload = serde_json::json!({
+        "source_folder": source_folder,
+        "target_folder": target_folder_name,
+        "uid": uid,
+        "message_id_hdr": message_id_hdr,
+        "provider": provider,
+    })
+    .to_string();
+
+    tx.execute(
+        "INSERT INTO sync_queue (account_id, action, payload_json, status) VALUES (?1, ?2, ?3, 'pending')",
+        params![account_id, action, payload],
+    )?;
+
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn list_pending_sync_jobs(conn: &Connection, limit: usize) -> Result<Vec<SyncQueueJob>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, account_id, action, payload_json, status, retry_count
+        FROM sync_queue
+        WHERE status = 'pending'
+        ORDER BY id ASC
+        LIMIT ?1
+        "#,
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        Ok(SyncQueueJob {
+            id: r.get(0)?,
+            account_id: r.get(1)?,
+            action: r.get(2)?,
+            payload_json: r.get(3)?,
+            status: r.get(4)?,
+            retry_count: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn mark_sync_job_done(conn: &Connection, job_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE sync_queue SET status = 'done', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+        params![job_id],
+    )?;
+    Ok(())
+}
+
+pub fn mark_sync_job_retry(conn: &Connection, job_id: i64, _error_msg: &str) -> Result<()> {
+    conn.execute(
+        r#"
+        UPDATE sync_queue
+        SET retry_count = retry_count + 1,
+            status = CASE WHEN retry_count + 1 >= 5 THEN 'failed' ELSE 'pending' END,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE id = ?1
+        "#,
+        params![job_id],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +833,47 @@ mod tests {
         assert_eq!(accounts[0].email, "a@example.com");
         assert_eq!(delete_account(&conn, acct).unwrap(), 1);
         assert!(list_accounts(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn optimistic_mutations_enqueue_and_retry_exhaustion() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        init_db(&conn).expect("init db");
+
+        let acct = upsert_account(&conn, "u@example.com", "imap", "imap.example.com", 993)
+            .expect("upsert account");
+        let inbox = upsert_folder(&conn, acct, "INBOX", "inbox", Some(1), 0).unwrap();
+        let _archive = upsert_folder(&conn, acct, "Archive", "archive", Some(2), 0).unwrap();
+        let _trash = upsert_folder(&conn, acct, "Trash", "trash", Some(3), 0).unwrap();
+
+        let msg1 = upsert_message(&conn, acct, inbox, 10, "One", "a@b.com", "2026-12-21T01:00:00Z", "hi", false).unwrap();
+        let msg2 = upsert_message(&conn, acct, inbox, 11, "Two", "a@b.com", "2026-12-21T02:00:00Z", "yo", false).unwrap();
+        refresh_folder_counts(&conn, inbox).unwrap();
+
+        assert!(set_message_read(&conn, msg1, true).unwrap());
+        assert!(set_message_flagged(&conn, msg1, true).unwrap());
+        assert!(move_message_to_role(&conn, msg1, "archive").unwrap());
+        assert!(move_message_to_role(&conn, msg2, "trash").unwrap());
+
+        let jobs = list_pending_sync_jobs(&conn, 20).unwrap();
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[0].action, "read");
+        assert_eq!(jobs[1].action, "flag");
+        assert_eq!(jobs[2].action, "archive");
+        assert_eq!(jobs[3].action, "delete");
+
+        // Mark first job done
+        mark_sync_job_done(&conn, jobs[0].id).unwrap();
+        assert_eq!(list_pending_sync_jobs(&conn, 20).unwrap().len(), 3);
+
+        // Exhaust 5 retries on second job -> marked 'failed'
+        for _ in 0..5 {
+            mark_sync_job_retry(&conn, jobs[1].id, "transient error").unwrap();
+        }
+        let status: String = conn
+            .query_row("SELECT status FROM sync_queue WHERE id = ?1", params![jobs[1].id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(list_pending_sync_jobs(&conn, 20).unwrap().len(), 2);
     }
 }

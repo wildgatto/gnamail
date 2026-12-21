@@ -6,16 +6,20 @@ export type MessageListItem = Pick<
   "id" | "folder_id" | "uid" | "subject" | "from_addr" | "date_utc" | "is_read"
 > & {
   snippet?: string;
+  is_flagged?: boolean;
 };
 
 interface MessageListProps {
   messages: MessageListItem[];
   selectedMessageId: number | null;
   onSelect: (id: number) => void;
+  onToggleFlag?: (id: number, nextFlagged: boolean) => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   loading: boolean;
+  onLoadOlder?: () => void;
+  loadingOlder?: boolean;
 }
 
 const ROW_HEIGHT = 76;
@@ -40,26 +44,38 @@ export function MessageList({
   messages,
   selectedMessageId,
   onSelect,
+  onToggleFlag,
   searchQuery,
   onSearchChange,
   searchInputRef,
   loading,
+  onLoadOlder,
+  loadingOlder = false,
 }: MessageListProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
+  const [filterMode, setFilterMode] = useState<"all" | "unread" | "flagged">(
+    "all"
+  );
+
+  const filteredMessages = messages.filter((m) => {
+    if (filterMode === "unread") return !m.is_read;
+    if (filterMode === "flagged") return Boolean(m.is_flagged);
+    return true;
+  });
 
   const viewportHeight = containerRef.current?.clientHeight ?? 640;
   const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
   const endIndex = Math.min(
-    messages.length,
+    filteredMessages.length,
     Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN
   );
-  const visible = messages.slice(startIndex, endIndex);
-  const totalHeight = messages.length * ROW_HEIGHT;
+  const visible = filteredMessages.slice(startIndex, endIndex);
+  const totalHeight = filteredMessages.length * ROW_HEIGHT;
 
   return (
-    <section className="flex h-full flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950">
-      <div className="border-b border-slate-200 p-2.5 dark:border-slate-800">
+    <section className="flex h-full min-w-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950">
+      <div className="space-y-2 border-b border-slate-200 p-2.5 dark:border-slate-800">
         <input
           ref={searchInputRef}
           type="search"
@@ -68,6 +84,25 @@ export function MessageList({
           placeholder="Search mail (press /)"
           className="w-full rounded border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
         />
+        <div className="flex gap-1">
+          {(["all", "unread", "flagged"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => {
+                setFilterMode(mode);
+                setScrollTop(0);
+              }}
+              className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium capitalize transition-colors ${
+                filterMode === mode
+                  ? "bg-blue-600 text-white"
+                  : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+              }`}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div
@@ -75,11 +110,15 @@ export function MessageList({
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         className="relative flex-1 overflow-y-auto"
       >
-        {loading && messages.length === 0 ? (
+        {loading && filteredMessages.length === 0 ? (
           <div className="p-4 text-sm text-slate-500">Loading messages...</div>
-        ) : messages.length === 0 ? (
+        ) : filteredMessages.length === 0 ? (
           <div className="p-4 text-sm text-slate-500">
-            {searchQuery.trim() ? "No matching messages." : "No messages in this folder."}
+            {searchQuery.trim()
+              ? "No matching messages."
+              : filterMode !== "all"
+                ? `No ${filterMode} messages.`
+                : "No messages in this folder."}
           </div>
         ) : (
           <div style={{ height: totalHeight, position: "relative" }}>
@@ -127,8 +166,33 @@ export function MessageList({
                           {env.from_addr}
                         </span>
                       </span>
-                      <span className="shrink-0 text-[11px] text-slate-400">
+                      <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-slate-400">
                         {formatShortDate(env.date_utc)}
+                        {onToggleFlag && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            aria-label={env.is_flagged ? "Unflag message" : "Flag message"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleFlag(env.id, !env.is_flagged);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onToggleFlag(env.id, !env.is_flagged);
+                              }
+                            }}
+                            className={`cursor-pointer text-sm leading-none ${
+                              env.is_flagged
+                                ? "text-amber-500"
+                                : "text-slate-300 hover:text-amber-400 dark:text-slate-600"
+                            }`}
+                          >
+                            {env.is_flagged ? "★" : "☆"}
+                          </span>
+                        )}
                       </span>
                     </div>
                     <div
@@ -147,6 +211,18 @@ export function MessageList({
                 </button>
               );
             })}
+          </div>
+        )}
+        {onLoadOlder && !searchQuery.trim() && messages.length >= 50 && (
+          <div className="border-t border-slate-100 p-2 text-center dark:border-slate-800">
+            <button
+              type="button"
+              disabled={loadingOlder}
+              onClick={onLoadOlder}
+              className="rounded border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {loadingOlder ? "Loading older…" : "Load older messages"}
+            </button>
           </div>
         )}
       </div>

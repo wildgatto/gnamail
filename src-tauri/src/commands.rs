@@ -2,13 +2,14 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::db::fts::{self, SearchResult};
 use crate::db::queries::{self, AccountRecord, AttachmentRecord, CachedMessage, FolderRecord};
 use crate::mail::auth_oauth;
 use crate::mail::pimalaya_client::{self, ImapCredentials};
 use crate::mail::sanitizer;
+use crate::mail::smtp_client::{self, DraftMessage, OutgoingAttachment, SmtpAuth};
 use crate::mail::sync_worker;
 
 pub struct DbState(pub Arc<Mutex<Connection>>);
@@ -58,6 +59,8 @@ pub async fn add_imap_account(
     password: String,
     imap_host: String,
     imap_port: u16,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
     display_name: Option<String>,
 ) -> Result<AccountRecord, String> {
     let trimmed_email = email.trim().to_string();
@@ -65,6 +68,14 @@ pub async fn add_imap_account(
     if trimmed_email.is_empty() || password.is_empty() || trimmed_host.is_empty() {
         return Err("Email, password, and IMAP host are required.".to_string());
     }
+
+    let (default_smtp_host, default_smtp_port) =
+        smtp_client::derive_default_smtp("imap", &trimmed_host);
+    let resolved_smtp_host = smtp_host
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_smtp_host);
+    let resolved_smtp_port = smtp_port.unwrap_or(default_smtp_port);
 
     let test_creds = ImapCredentials {
         email: trimmed_email.clone(),
@@ -81,8 +92,16 @@ pub async fn add_imap_account(
 
     let account = {
         let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
-        let id = queries::upsert_account(&conn, &trimmed_email, "imap", &trimmed_host, imap_port)
-            .map_err(|e| e.to_string())?;
+        let id = queries::upsert_account_with_smtp(
+            &conn,
+            &trimmed_email,
+            "imap",
+            &trimmed_host,
+            imap_port,
+            &resolved_smtp_host,
+            resolved_smtp_port,
+        )
+        .map_err(|e| e.to_string())?;
         AccountRecord {
             id,
             email: trimmed_email,
@@ -90,6 +109,8 @@ pub async fn add_imap_account(
             display_name: display_name.unwrap_or_default(),
             imap_host: trimmed_host,
             imap_port,
+            smtp_host: resolved_smtp_host,
+            smtp_port: resolved_smtp_port,
         }
     };
 
@@ -307,4 +328,335 @@ pub async fn get_message_body(
         blocked_remote_images,
         attachments,
     })
+}
+
+#[tauri::command]
+pub fn mark_message_read(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    message_id: i64,
+    is_read: bool,
+) -> Result<(), String> {
+    {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::set_message_read(&conn, message_id, is_read).map_err(|e| e.to_string())?;
+    }
+    sync_worker::kick_sync_queue(app, Arc::clone(&state.0));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn toggle_message_flag(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    message_id: i64,
+    is_flagged: bool,
+) -> Result<(), String> {
+    {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::set_message_flagged(&conn, message_id, is_flagged).map_err(|e| e.to_string())?;
+    }
+    sync_worker::kick_sync_queue(app, Arc::clone(&state.0));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn archive_message(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    message_id: i64,
+) -> Result<(), String> {
+    {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::move_message_to_role(&conn, message_id, "archive").map_err(|e| e.to_string())?;
+    }
+    sync_worker::kick_sync_queue(app, Arc::clone(&state.0));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_message(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    message_id: i64,
+) -> Result<(), String> {
+    {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::move_message_to_role(&conn, message_id, "trash").map_err(|e| e.to_string())?;
+    }
+    sync_worker::kick_sync_queue(app, Arc::clone(&state.0));
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn send_message(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    account_id: i64,
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+    subject: String,
+    body_text: String,
+    in_reply_to: Option<String>,
+    references: Option<String>,
+    attachments: Vec<OutgoingAttachment>,
+) -> Result<(), String> {
+    let (account, sent_folder) = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let acct = queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| format!("Account {} not found", account_id))?;
+        let sent = queries::get_sent_folder_name(&conn, account_id).unwrap_or(None);
+        (acct, sent)
+    };
+
+    let draft = DraftMessage {
+        to,
+        cc,
+        bcc,
+        subject,
+        body_text,
+        in_reply_to,
+        references,
+        attachments,
+    };
+
+    let auth = match account.provider.as_str() {
+        "imap" => {
+            let password = pimalaya_client::load_imap_password(&account.email)
+                .map_err(|e| e.to_string())?;
+            SmtpAuth::Password {
+                username: account.email.clone(),
+                password,
+            }
+        }
+        "gmail" => {
+            let (email, access_token) = auth_oauth::ensure_valid_access_token()
+                .await
+                .map_err(|e| e.to_string())?;
+            SmtpAuth::Xoauth2 {
+                email,
+                access_token,
+            }
+        }
+        other => return Err(format!("Unsupported mail provider: {}", other)),
+    };
+
+    let raw_bytes = smtp_client::send_email(&account, auth, &draft).await?;
+
+    // For non-Gmail IMAP accounts, append a copy into the Sent folder.
+    if account.provider == "imap" {
+        let target_sent = sent_folder.unwrap_or_else(|| "Sent".to_string());
+        if let Ok(password) = pimalaya_client::load_imap_password(&account.email) {
+            let creds = ImapCredentials {
+                email: account.email.clone(),
+                password,
+                host: account.imap_host.clone(),
+                port: account.imap_port,
+            };
+            if let Ok(mut session) = pimalaya_client::connect_and_login(&creds).await {
+                let _ = pimalaya_client::append_message_on_session(
+                    &mut session,
+                    &target_sent,
+                    &raw_bytes,
+                )
+                .await;
+                let _ = session.logout().await;
+            }
+        }
+        let db = Arc::clone(&state.0);
+        let _ = sync_worker::sync_once(&app, &db).await;
+    } else if account.provider == "gmail" {
+        let db = Arc::clone(&state.0);
+        let _ = sync_worker::sync_gmail_once(&app, &db).await;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_external_link(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("Only http:// and https:// links can be opened externally.".to_string());
+    }
+    open_external_url(trimmed)
+}
+
+#[tauri::command]
+pub async fn download_attachment(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    message_id: i64,
+    attachment_index: usize,
+) -> Result<String, String> {
+    let record = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        queries::get_message_by_id(&conn, message_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Message {} not found", message_id))?
+    };
+
+    let mut session = match record.account_provider.as_str() {
+        "imap" => {
+            let password = pimalaya_client::load_imap_password(&record.account_email)
+                .map_err(|e| e.to_string())?;
+            let creds = ImapCredentials {
+                email: record.account_email.clone(),
+                password,
+                host: record.imap_host.clone(),
+                port: record.imap_port,
+            };
+            pimalaya_client::connect_and_login(&creds)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        "gmail" => {
+            let (email, access_token) = auth_oauth::ensure_valid_access_token()
+                .await
+                .map_err(|e| e.to_string())?;
+            let payload = auth_oauth::build_xoauth2_payload(&email, &access_token);
+            pimalaya_client::connect_xoauth2(
+                auth_oauth::GMAIL_IMAP_HOST,
+                auth_oauth::GMAIL_IMAP_PORT,
+                payload,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        other => return Err(format!("Unsupported mail provider: {}", other)),
+    };
+
+    let raw_res = pimalaya_client::fetch_raw_message_on_session(
+        &mut session,
+        &record.folder_name,
+        record.uid,
+    )
+    .await;
+    let _ = session.logout().await;
+    let raw = raw_res.map_err(|e| e.to_string())?;
+
+    let msg = mail_parser::MessageParser::default()
+        .parse(&raw)
+        .ok_or_else(|| "Failed to parse RFC 5322 message".to_string())?;
+
+    use mail_parser::MimeHeaders;
+    let att = msg
+        .attachment(attachment_index)
+        .ok_or_else(|| format!("Attachment index {} not found", attachment_index))?;
+    let safe_name = pimalaya_client::sanitize_attachment_filename(
+        att.attachment_name().unwrap_or("attachment"),
+    );
+
+    let downloads_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Could not locate Downloads directory: {}", e))?;
+    std::fs::create_dir_all(&downloads_dir)
+        .map_err(|e| format!("Failed to create Downloads directory: {}", e))?;
+
+    let mut dest = downloads_dir.join(&safe_name);
+    if dest.exists() {
+        let stem = dest
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let ext = dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e))
+            .unwrap_or_default();
+        let mut n = 1u32;
+        while dest.exists() {
+            dest = downloads_dir.join(format!("{} ({}){}", stem, n, ext));
+            n += 1;
+        }
+    }
+
+    std::fs::write(&dest, att.contents())
+        .map_err(|e| format!("Failed to write attachment: {}", e))?;
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn load_older_messages(
+    state: State<'_, DbState>,
+    folder_id: i64,
+) -> Result<usize, String> {
+    let (folder, account, cached_count) = {
+        let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let folder = queries::list_cached_folders(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|f| f.id == folder_id)
+            .ok_or_else(|| format!("Folder {} not found", folder_id))?;
+        let account = queries::list_accounts(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == folder.account_id)
+            .ok_or_else(|| format!("Account {} not found", folder.account_id))?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+                rusqlite::params![folder_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        (folder, account, usize::try_from(count).unwrap_or(0))
+    };
+
+    let mut session = match account.provider.as_str() {
+        "imap" => {
+            let password = pimalaya_client::load_imap_password(&account.email)
+                .map_err(|e| e.to_string())?;
+            let creds = ImapCredentials {
+                email: account.email.clone(),
+                password,
+                host: account.imap_host.clone(),
+                port: account.imap_port,
+            };
+            pimalaya_client::connect_and_login(&creds)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        "gmail" => {
+            let (email, access_token) = auth_oauth::ensure_valid_access_token()
+                .await
+                .map_err(|e| e.to_string())?;
+            let payload = auth_oauth::build_xoauth2_payload(&email, &access_token);
+            pimalaya_client::connect_xoauth2(
+                auth_oauth::GMAIL_IMAP_HOST,
+                auth_oauth::GMAIL_IMAP_PORT,
+                payload,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        other => return Err(format!("Unsupported mail provider: {}", other)),
+    };
+
+    let res = pimalaya_client::fetch_envelopes_page_on_session(
+        &mut session,
+        &folder.name,
+        50,
+        cached_count,
+    )
+    .await;
+    let _ = session.logout().await;
+    let (_uidvalidity, envelopes) = res.map_err(|e| e.to_string())?;
+    let fetched = envelopes.len();
+
+    let conn = state.0.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+    for env in &envelopes {
+        queries::upsert_envelope(&conn, account.id, folder.id, env)
+            .map_err(|e| e.to_string())?;
+    }
+    queries::refresh_folder_counts(&conn, folder.id).map_err(|e| e.to_string())?;
+    Ok(fetched)
 }

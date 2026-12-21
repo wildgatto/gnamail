@@ -73,6 +73,28 @@
 - Local release bundles built with `NO_STRIP=true cargo tauri build --bundles rpm,appimage`:
   - `src-tauri/target/release/bundle/rpm/GnaMail-0.1.0-1.x86_64.rpm` (6.90 MiB)
   - `src-tauri/target/release/bundle/appimage/GnaMail_0.1.0_amd64.AppImage` (85.99 MiB)
+- Implemented optimistic two-way mail actions backed by `sync_queue` and IMAP replay worker:
+  - `src-tauri/src/db/queries.rs`: added `SyncQueueJob`, transactional `set_message_read`, `set_message_flagged`, `move_message_to_role`, `list_pending_sync_jobs`, `mark_sync_job_done`, and `mark_sync_job_retry` (marks `'failed'` after 5 retries).
+  - `src-tauri/src/mail/pimalaya_client.rs`: added `set_flags_on_session` (`UID STORE +/-FLAGS.SILENT`) and `move_or_delete_on_session` (`UID COPY` + `\\Deleted` + `EXPUNGE`).
+  - `src-tauri/src/mail/sync_worker.rs`: added `process_sync_queue` (groups by `account_id`, opens one IMAP/XOAUTH2 session per account, handles Gmail archive by removing from `INBOX` without deleting) and `kick_sync_queue`; called before each sync cycle in `spawn_sync_worker`.
+  - `src-tauri/src/commands.rs` & `lib.rs`: exposed `mark_message_read`, `toggle_message_flag`, `archive_message`, and `delete_message`.
+  - `src/components/MessageList/MessageList.tsx`: added clickable star/flag indicator (`is_flagged`) and confirmed `snippet` rendering for FTS5 search results.
+  - `src/components/ReadingPane/ReadingPane.tsx` & `src/App.tsx`: auto-marks unread messages read on open, wired **Delete** (`Delete`/`Backspace`), **Archive** (`e`), and **Unread/Read** (`u`) buttons and shortcuts with optimistic UI updates and toast feedback.
+- Implemented message Composer and authenticated SMTP sending (generic IMAP/SMTP + Gmail XOAUTH2):
+  - `src-tauri/Cargo.toml`: added `lettre` (`0.11`, `tokio1-rustls-tls`, `smtp-transport`, `builder`).
+  - `src-tauri/src/db/schema.rs` & `queries.rs`: added idempotent `smtp_host` / `smtp_port` migration on `accounts`, updated `AccountRecord` and `add_imap_account` (with `upsert_account_with_smtp`), and added `get_sent_folder_name`.
+  - `src-tauri/src/mail/smtp_client.rs`: added `derive_default_smtp`, `build_message` (To/CC/BCC, `In-Reply-To`, `References`, attachments), and `send_email` (implicit TLS on 465, STARTTLS on 587; `PLAIN`/`LOGIN` for IMAP and `XOAUTH2` for Gmail; returns raw RFC 5322 bytes).
+  - `src-tauri/src/mail/pimalaya_client.rs`, `commands.rs`, & `lib.rs`: added `append_message_on_session` and exposed `send_message` (sends via SMTP, `IMAP APPEND`s to `Sent` for non-Gmail accounts, and triggers sync).
+  - `src/components/Composer/Composer.tsx`, `src/components/Sidebar/Sidebar.tsx`, `src/components/ReadingPane/ReadingPane.tsx`, & `src/App.tsx`: added modal Composer with From/To/CC/BCC/Subject/body/attachments, **Compose (`c`)**, **Reply (`r`)**, **Reply All**, and **Forward** with quoted text and `Re:`/`Fwd:` prefixes.
+- Latest verification: `cargo test` (17 passed, 0 failed), `cargo check` (1 pre-existing `rustls::crypto::ring::default_provider` deprecation warning), and `npm run build` all pass.
+- Daily-driver reading experience polish:
+  - `src-tauri/src/mail/pimalaya_client.rs`: added `sanitize_attachment_filename`, `resolve_cid_images` (inline `cid:` -> base64 `data:image/...` URIs), `fetch_raw_message_on_session`, and `fetch_envelopes_page_on_session` with offset support.
+  - `src-tauri/src/mail/sanitizer.rs`: allowed safe raster `data:image/*;base64,...` URIs on `img[src]` (blocking `data:image/svg+xml` and `data:` on `a[href]`) while keeping remote `http://`/`https://` images blocked by default; set `target="_blank"` and `rel="noopener noreferrer"` on all `<a>` tags.
+  - `src-tauri/src/commands.rs` & `lib.rs`: added `open_external_link` (strict `http://`/`https://` check), `download_attachment` (writes sanitized filename to Downloads dir), and `load_older_messages` (fetches next 50 older envelopes into SQLite).
+  - `src/components/ReadingPane/ReadingPane.tsx`: clickable attachment chips invoking `download_attachment` with toast feedback, and `sandbox="allow-popups allow-popups-to-escape-sandbox"` for safe external link opening without enabling scripts.
+  - `src/components/MessageList/MessageList.tsx`: added quick filter pills (`All`, `Unread`, `Flagged`) and `"Load older messages"` pagination button when `messages.length >= 50`.
+  - `src/App.tsx`: drag-resizable 3-pane dividers for Sidebar and MessageList with min/max bounds and `localStorage` persistence.
+- Verification: `cargo test` (20 passed, 0 failed), `cargo check` (1 pre-existing `rustls` deprecation warning), and `npm ci && npm run build` all pass.
 - Updated `.gitignore`, `README.md`, and added `AGENTS.md` and `HANDOFF.md`.
 
 ## Google Cloud Console Setup (Gmail OAuth2 Local Testing)

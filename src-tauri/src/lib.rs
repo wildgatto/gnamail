@@ -44,6 +44,14 @@ pub fn run() {
             commands::trigger_sync,
             commands::search_messages,
             commands::get_message_body,
+            commands::mark_message_read,
+            commands::toggle_message_flag,
+            commands::archive_message,
+            commands::delete_message,
+            commands::send_message,
+            commands::open_external_link,
+            commands::download_attachment,
+            commands::load_older_messages,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GnáMail");

@@ -16,6 +16,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             display_name  TEXT NOT NULL DEFAULT '',
             imap_host     TEXT NOT NULL,
             imap_port     INTEGER NOT NULL DEFAULT 993,
+            smtp_host     TEXT NOT NULL DEFAULT '',
+            smtp_port     INTEGER NOT NULL DEFAULT 465,
             created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         );
 
@@ -114,6 +116,25 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
+
+    // Idempotent migrations for existing databases created before SMTP support.
+    let mut stmt = conn.prepare("PRAGMA table_info(accounts);")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get(1))?
+        .collect::<Result<Vec<_>>>()?;
+    if !cols.iter().any(|c| c == "smtp_host") {
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN smtp_host TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "smtp_port") {
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN smtp_port INTEGER NOT NULL DEFAULT 465",
+            [],
+        )?;
+    }
+
     Ok(())
 }
 

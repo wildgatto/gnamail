@@ -5,6 +5,8 @@ export interface AccountRecord {
   display_name: string;
   imap_host: string;
   imap_port: number;
+  smtp_host: string;
+  smtp_port: number;
 }
 
 export interface FolderInfo {

@@ -10,6 +10,7 @@ interface SidebarProps {
   activeSection: AppSection;
   onSelectSection: (section: AppSection) => void;
   onOpenAddAccount: () => void;
+  onCompose: () => void;
 }
 
 export function Sidebar({
@@ -20,6 +21,7 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   onOpenAddAccount,
+  onCompose,
 }: SidebarProps) {
   const totalUnread = folders.reduce((sum, f) => sum + f.unread_count, 0);
 
@@ -42,6 +44,15 @@ export function Sidebar({
             + Add Account
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={onCompose}
+          disabled={accounts.length === 0}
+          className="mt-2.5 w-full rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Compose (c)
+        </button>
 
         {accounts.length > 0 && (
           <div className="mt-2 space-y-1 text-[11px]">

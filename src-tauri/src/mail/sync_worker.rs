@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
 use crate::db::queries;
@@ -171,10 +173,173 @@ pub fn archive_gmail_message(
     .map_err(|e| e.to_string())
 }
 
+async fn open_account_session(
+    acct: &queries::AccountRecord,
+) -> Result<ImapSession, String> {
+    match acct.provider.as_str() {
+        "imap" => {
+            let password = pimalaya_client::load_imap_password(&acct.email)
+                .map_err(|e| e.to_string())?;
+            let creds = ImapCredentials {
+                email: acct.email.clone(),
+                password,
+                host: acct.imap_host.clone(),
+                port: acct.imap_port,
+            };
+            pimalaya_client::connect_and_login(&creds)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "gmail" => {
+            let (email, access_token) = auth_oauth::ensure_valid_access_token()
+                .await
+                .map_err(|e| e.to_string())?;
+            let payload = auth_oauth::build_xoauth2_payload(&email, &access_token);
+            pimalaya_client::connect_xoauth2(GMAIL_IMAP_HOST, GMAIL_IMAP_PORT, payload)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unsupported provider: {}", other)),
+    }
+}
+
+/// Replay pending optimistic mutations from `sync_queue` against IMAP.
+pub async fn process_sync_queue(
+    app: &AppHandle,
+    db: &Arc<Mutex<Connection>>,
+) -> Result<(), String> {
+    let (jobs, accounts) = {
+        let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+        let jobs = queries::list_pending_sync_jobs(&conn, 50).map_err(|e| e.to_string())?;
+        let accounts = queries::list_accounts(&conn).map_err(|e| e.to_string())?;
+        (jobs, accounts)
+    };
+
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let mut grouped: BTreeMap<i64, Vec<queries::SyncQueueJob>> = BTreeMap::new();
+    for job in jobs {
+        grouped.entry(job.account_id).or_default().push(job);
+    }
+
+    let mut any_done = false;
+    for (account_id, account_jobs) in grouped {
+        let Some(acct) = accounts.iter().find(|a| a.id == account_id) else {
+            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+            for job in account_jobs {
+                let _ = queries::mark_sync_job_retry(&conn, job.id, "account not found");
+            }
+            continue;
+        };
+
+        let mut session = match open_account_session(acct).await {
+            Ok(s) => s,
+            Err(err) => {
+                let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+                for job in account_jobs {
+                    let _ = queries::mark_sync_job_retry(&conn, job.id, &err);
+                }
+                continue;
+            }
+        };
+
+        for job in account_jobs {
+            let payload: Value = match serde_json::from_str(&job.payload_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+                    let _ = queries::mark_sync_job_retry(&conn, job.id, &e.to_string());
+                    continue;
+                }
+            };
+
+            let uid = payload.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let exec_res = match job.action.as_str() {
+                "read" | "unread" | "flag" | "unflag" => {
+                    let folder = payload
+                        .get("folder_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("INBOX");
+                    let (flag, add) = match job.action.as_str() {
+                        "read" => ("\\Seen", true),
+                        "unread" => ("\\Seen", false),
+                        "flag" => ("\\Flagged", true),
+                        _ => ("\\Flagged", false),
+                    };
+                    pimalaya_client::set_flags_on_session(&mut session, folder, uid, flag, add)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                "archive" | "delete" | "move" => {
+                    let source = payload
+                        .get("source_folder")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("INBOX");
+                    let target = payload.get("target_folder").and_then(|v| v.as_str());
+                    let provider = payload
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("imap");
+                    let effective_target = if job.action == "archive" && provider == "gmail" {
+                        None
+                    } else {
+                        target
+                    };
+                    pimalaya_client::move_or_delete_on_session(
+                        &mut session,
+                        source,
+                        uid,
+                        effective_target,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                }
+                other => Err(format!("Unknown sync_queue action: {}", other)),
+            };
+
+            let conn = db.lock().map_err(|e| format!("DB lock poisoned: {}", e))?;
+            match exec_res {
+                Ok(()) => {
+                    let _ = queries::mark_sync_job_done(&conn, job.id);
+                    any_done = true;
+                }
+                Err(err) => {
+                    let _ = queries::mark_sync_job_retry(&conn, job.id, &err);
+                }
+            }
+        }
+
+        let _ = session.logout().await;
+    }
+
+    if any_done {
+        let _ = app.emit(
+            "mail:updated",
+            MailUpdatedPayload {
+                folder: "SYNC_QUEUE".to_string(),
+                folder_id: 0,
+                new_messages: 0,
+            },
+        );
+    }
+
+    Ok(())
+}
+
+/// Trigger an immediate background replay of `sync_queue`.
+pub fn kick_sync_queue(app: AppHandle, db: Arc<Mutex<Connection>>) {
+    tauri::async_runtime::spawn(async move {
+        let _ = process_sync_queue(&app, &db).await;
+    });
+}
+
 /// Spawn the background tokio sync worker loop.
 pub fn spawn_sync_worker(app: AppHandle, db: Arc<Mutex<Connection>>) {
     tauri::async_runtime::spawn(async move {
         loop {
+            let _ = process_sync_queue(&app, &db).await;
             let _ = sync_once(&app, &db).await;
             let _ = sync_gmail_once(&app, &db).await;
             tokio::time::sleep(Duration::from_secs(SYNC_INTERVAL_SECS)).await;

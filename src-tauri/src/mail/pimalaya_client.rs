@@ -240,6 +240,15 @@ pub async fn fetch_envelopes_on_session(
     folder: &str,
     limit: usize,
 ) -> Result<(Option<u32>, Vec<EnvelopeSummary>), MailError> {
+    fetch_envelopes_page_on_session(session, folder, limit, 0).await
+}
+
+pub async fn fetch_envelopes_page_on_session(
+    session: &mut ImapSession,
+    folder: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<(Option<u32>, Vec<EnvelopeSummary>), MailError> {
     let mailbox = session
         .select(folder)
         .await
@@ -251,9 +260,14 @@ pub async fn fetch_envelopes_on_session(
         return Ok((uidvalidity, Vec::new()));
     }
 
+    let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+    if offset_u32 >= total {
+        return Ok((uidvalidity, Vec::new()));
+    }
+    let end = total.saturating_sub(offset_u32);
     let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
-    let start = total.saturating_sub(limit_u32 - 1).max(1);
-    let range = format!("{}:{}", start, total);
+    let start = end.saturating_sub(limit_u32 - 1).max(1);
+    let range = format!("{}:{}", start, end);
 
     let fetches: Vec<_> = session
         .fetch(&range, "(UID FLAGS RFC822.HEADER)")
@@ -345,6 +359,48 @@ fn make_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
+pub fn sanitize_attachment_filename(name: &str) -> String {
+    let base = name
+        .replace('\0', "")
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cleaned = base.trim_start_matches('.').trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "attachment".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+pub fn resolve_cid_images(html: &str, inline_images: &[(String, String, Vec<u8>)]) -> String {
+    use base64::Engine;
+    let mut out = html.to_string();
+    for (raw_cid, mime_type, bytes) in inline_images {
+        let cid = raw_cid.trim().trim_matches(|c| c == '<' || c == '>');
+        if cid.is_empty() {
+            continue;
+        }
+        let lower_mime = mime_type.trim().to_ascii_lowercase();
+        if !lower_mime.starts_with("image/") {
+            continue;
+        }
+        let data_uri = format!(
+            "data:{};base64,{}",
+            lower_mime,
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        let needle_lower = format!("cid:{}", cid);
+        out = out.replace(&needle_lower, &data_uri);
+        let needle_upper = format!("CID:{}", cid);
+        out = out.replace(&needle_upper, &data_uri);
+    }
+    out
+}
+
 pub fn parse_rfc5322_body(raw: &[u8]) -> Result<ParsedMessageBody, MailError> {
     let msg = MessageParser::default()
         .parse(raw)
@@ -363,9 +419,10 @@ pub fn parse_rfc5322_body(raw: &[u8]) -> Result<ParsedMessageBody, MailError> {
         .unwrap_or_default();
 
     let body_text = msg.body_text(0).map(|s| s.into_owned()).unwrap_or_default();
-    let body_html = msg.body_html(0).map(|s| s.into_owned());
+    let mut body_html = msg.body_html(0).map(|s| s.into_owned());
     let snippet = make_snippet(&body_text, 160);
 
+    let mut inline_images: Vec<(String, String, Vec<u8>)> = Vec::new();
     let attachments = msg
         .attachments()
         .map(|att| {
@@ -380,8 +437,14 @@ pub fn parse_rfc5322_body(raw: &[u8]) -> Result<ParsedMessageBody, MailError> {
                     None => ct.ctype().to_string(),
                 })
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            let size_bytes = att.contents().len() as u64;
+            let contents = att.contents();
+            let size_bytes = contents.len() as u64;
             let content_id = att.content_id().map(|s| s.to_string());
+            if let Some(cid) = &content_id {
+                if mime_type.to_ascii_lowercase().starts_with("image/") {
+                    inline_images.push((cid.clone(), mime_type.clone(), contents.to_vec()));
+                }
+            }
             AttachmentMeta {
                 filename,
                 mime_type,
@@ -390,6 +453,14 @@ pub fn parse_rfc5322_body(raw: &[u8]) -> Result<ParsedMessageBody, MailError> {
             }
         })
         .collect();
+
+    if let Some(html) = body_html.take() {
+        body_html = Some(if inline_images.is_empty() {
+            html
+        } else {
+            resolve_cid_images(&html, &inline_images)
+        });
+    }
 
     Ok(ParsedMessageBody {
         message_id,
@@ -401,11 +472,11 @@ pub fn parse_rfc5322_body(raw: &[u8]) -> Result<ParsedMessageBody, MailError> {
     })
 }
 
-pub async fn fetch_message_body_on_session(
+pub async fn fetch_raw_message_on_session(
     session: &mut ImapSession,
     folder: &str,
     uid: u32,
-) -> Result<ParsedMessageBody, MailError> {
+) -> Result<Vec<u8>, MailError> {
     session
         .select(folder)
         .await
@@ -420,11 +491,18 @@ pub async fn fetch_message_body_on_session(
         .await
         .map_err(|e| MailError::Imap(format!("IMAP UID FETCH stream failed: {}", e)))?;
 
-    let raw = fetches
+    fetches
         .into_iter()
         .find_map(|f| f.body().map(|b| b.to_vec()))
-        .ok_or_else(|| MailError::Imap(format!("Message body not found for UID {}", uid)))?;
+        .ok_or_else(|| MailError::Imap(format!("Message body not found for UID {}", uid)))
+}
 
+pub async fn fetch_message_body_on_session(
+    session: &mut ImapSession,
+    folder: &str,
+    uid: u32,
+) -> Result<ParsedMessageBody, MailError> {
+    let raw = fetch_raw_message_on_session(session, folder, uid).await?;
     parse_rfc5322_body(&raw)
 }
 
@@ -437,6 +515,82 @@ pub async fn fetch_message_body(
     let res = fetch_message_body_on_session(&mut session, folder, uid).await;
     let _ = session.logout().await;
     res
+}
+
+pub async fn set_flags_on_session(
+    session: &mut ImapSession,
+    folder: &str,
+    uid: u32,
+    flag: &str,
+    add: bool,
+) -> Result<(), MailError> {
+    session
+        .select(folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP SELECT '{}' failed: {}", folder, e)))?;
+
+    let op = if add { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
+    let query = format!("{} ({})", op, flag);
+    let uid_str = uid.to_string();
+    let _: Vec<_> = session
+        .uid_store(&uid_str, &query)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP UID STORE {} failed: {}", uid, e)))?
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP UID STORE stream failed: {}", e)))?;
+
+    Ok(())
+}
+
+pub async fn move_or_delete_on_session(
+    session: &mut ImapSession,
+    source_folder: &str,
+    uid: u32,
+    target_folder: Option<&str>,
+) -> Result<(), MailError> {
+    session
+        .select(source_folder)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP SELECT '{}' failed: {}", source_folder, e)))?;
+
+    let uid_str = uid.to_string();
+    if let Some(target) = target_folder {
+        session
+            .uid_copy(&uid_str, target)
+            .await
+            .map_err(|e| MailError::Imap(format!("IMAP UID COPY {} to '{}' failed: {}", uid, target, e)))?;
+    }
+
+    let _: Vec<_> = session
+        .uid_store(&uid_str, "+FLAGS.SILENT (\\Deleted)")
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP UID STORE \\Deleted {} failed: {}", uid, e)))?
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP UID STORE stream failed: {}", e)))?;
+
+    let _: Vec<_> = session
+        .expunge()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP EXPUNGE failed: {}", e)))?
+        .try_collect()
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP EXPUNGE stream failed: {}", e)))?;
+
+    Ok(())
+}
+
+pub async fn append_message_on_session(
+    session: &mut ImapSession,
+    folder: &str,
+    raw_bytes: &[u8],
+) -> Result<(), MailError> {
+    session
+        .append(folder, Some("(\\Seen)"), None, raw_bytes)
+        .await
+        .map_err(|e| MailError::Imap(format!("IMAP APPEND to '{}' failed: {}", folder, e)))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -493,5 +647,27 @@ mod tests {
         assert_eq!(infer_folder_role("[Gmail]/Spam"), "spam");
         assert_eq!(infer_folder_role("[Gmail]/All Mail"), "archive");
         assert_eq!(infer_folder_role("Projects"), "custom");
+    }
+
+    #[test]
+    fn sanitizes_attachment_filenames_against_traversal() {
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_attachment_filename("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(sanitize_attachment_filename(".."), "attachment");
+        assert_eq!(sanitize_attachment_filename("/"), "attachment");
+        assert_eq!(sanitize_attachment_filename("report 2026.pdf"), "report 2026.pdf");
+    }
+
+    #[test]
+    fn resolves_inline_cid_images_to_data_uris() {
+        let html = r#"<p>Logo: <img src="cid:logo1@example.com" alt="logo"></p>"#;
+        let inline = vec![(
+            "<logo1@example.com>".to_string(),
+            "image/png".to_string(),
+            vec![137, 80, 78, 71],
+        )];
+        let resolved = resolve_cid_images(html, &inline);
+        assert!(resolved.contains("data:image/png;base64,iVBORw=="));
+        assert!(!resolved.contains("cid:logo1@example.com"));
     }
 }

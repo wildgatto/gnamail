@@ -27,16 +27,43 @@ pub fn sanitize_email_html(raw_html: &str, allow_remote_images: bool) -> Sanitiz
     clean_content_tags.insert("embed");
     clean_content_tags.insert("form");
 
+    let mut url_schemes = HashSet::new();
+    url_schemes.insert("http");
+    url_schemes.insert("https");
+    url_schemes.insert("mailto");
+    url_schemes.insert("data");
+
     let mut builder = Builder::default();
     builder
         .clean_content_tags(clean_content_tags)
+        .url_schemes(url_schemes)
         .link_rel(Some("noopener noreferrer"))
+        .set_tag_attribute_value("a", "target", "_blank")
         .attribute_filter(move |element, attribute, value| {
             if element == "img" && attribute == "src" {
                 let lower = value.trim().to_ascii_lowercase();
+                if lower.starts_with("data:") {
+                    let is_safe_raster_image = lower.starts_with("data:image/png;")
+                        || lower.starts_with("data:image/jpeg;")
+                        || lower.starts_with("data:image/jpg;")
+                        || lower.starts_with("data:image/gif;")
+                        || lower.starts_with("data:image/webp;")
+                        || lower.starts_with("data:image/bmp;");
+                    return if is_safe_raster_image {
+                        Some(value.into())
+                    } else {
+                        None
+                    };
+                }
                 let is_remote = lower.starts_with("http://") || lower.starts_with("https://");
                 if is_remote && !allow_remote_images {
                     blocked_cb.store(true, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            if element == "a" && attribute == "href" {
+                let lower = value.trim().to_ascii_lowercase();
+                if lower.starts_with("data:") {
                     return None;
                 }
             }
@@ -76,5 +103,16 @@ mod tests {
         let allowed = sanitize_email_html(raw, true);
         assert!(!allowed.blocked_remote_images);
         assert!(allowed.html.contains("tracker.example.com"));
+    }
+
+    #[test]
+    fn allows_safe_inline_data_images_and_blocks_svg_data_uris() {
+        let raw = r#"<img src="data:image/png;base64,iVBORw=="><img src="data:image/svg+xml;base64,PHN2Zz4="><a href="https://example.com">link</a>"#;
+        let out = sanitize_email_html(raw, false);
+        assert!(!out.blocked_remote_images);
+        assert!(out.html.contains("data:image/png;base64,iVBORw=="));
+        assert!(!out.html.contains("svg+xml"));
+        assert!(out.html.contains(r#"target="_blank""#));
+        assert!(out.html.contains(r#"rel="noopener noreferrer""#));
     }
 }

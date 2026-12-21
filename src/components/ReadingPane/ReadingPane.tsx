@@ -6,7 +6,12 @@ import type { MessageListItem } from "../MessageList/MessageList";
 interface ReadingPaneProps {
   message: MessageListItem | null;
   onReply: () => void;
+  onReplyAll: () => void;
+  onForward: () => void;
+  onArchive: () => void;
+  onToggleUnread: () => void;
   onDelete: () => void;
+  onToast?: (msg: string) => void;
 }
 
 function escapeHtml(text: string): string {
@@ -23,10 +28,20 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
+export function ReadingPane({
+  message,
+  onReply,
+  onReplyAll,
+  onForward,
+  onArchive,
+  onToggleUnread,
+  onDelete,
+  onToast,
+}: ReadingPaneProps) {
   const [allowedForMessageId, setAllowedForMessageId] = useState<number | null>(
     null
   );
+  const [downloadingIndex, setDownloadingIndex] = useState<number | null>(null);
   const allowRemoteImages =
     message !== null && allowedForMessageId === message.id;
   const [body, setBody] = useState<MessageBodyResponse | null>(null);
@@ -110,13 +125,41 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
           <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
             {message.subject}
           </h2>
-          <div className="flex shrink-0 gap-2">
+          <div className="flex shrink-0 flex-wrap gap-1.5">
             <button
               type="button"
               onClick={onReply}
               className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               Reply (r)
+            </button>
+            <button
+              type="button"
+              onClick={onReplyAll}
+              className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Reply All
+            </button>
+            <button
+              type="button"
+              onClick={onForward}
+              className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Forward
+            </button>
+            <button
+              type="button"
+              onClick={onToggleUnread}
+              className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {message.is_read ? "Unread (u)" : "Read (u)"}
+            </button>
+            <button
+              type="button"
+              onClick={onArchive}
+              className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Archive (e)
             </button>
             <button
               type="button"
@@ -151,14 +194,34 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
 
       {body && body.attachments.length > 0 && (
         <div className="flex flex-wrap gap-2 border-b border-slate-200 bg-slate-50 px-6 py-2 dark:border-slate-800 dark:bg-slate-900/60">
-          {body.attachments.map((att) => (
-            <span
+          {body.attachments.map((att, idx) => (
+            <button
               key={att.id}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              type="button"
+              disabled={downloadingIndex === idx}
+              onClick={async () => {
+                setDownloadingIndex(idx);
+                try {
+                  const savedPath = await invoke<string>("download_attachment", {
+                    messageId: message.id,
+                    attachmentIndex: idx,
+                  });
+                  const filename = savedPath.split(/[/\\]/).pop() ?? att.filename;
+                  onToast?.(`Saved ${filename}`);
+                } catch (err) {
+                  setError(`Attachment download failed: ${String(err)}`);
+                } finally {
+                  setDownloadingIndex(null);
+                }
+              }}
+              title="Click to download to Downloads folder"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
-              <span className="font-medium">{att.filename}</span>
+              <span className="font-medium">
+                {downloadingIndex === idx ? "Saving…" : att.filename}
+              </span>
               <span className="text-slate-400">({formatBytes(att.size_bytes)})</span>
-            </span>
+            </button>
           ))}
         </div>
       )}
@@ -172,7 +235,7 @@ export function ReadingPane({ message, onReply, onDelete }: ReadingPaneProps) {
       ) : (
         <iframe
           title={message.subject}
-          sandbox=""
+          sandbox="allow-popups allow-popups-to-escape-sandbox"
           srcDoc={srcDoc}
           className="w-full flex-1 border-0 bg-white dark:bg-slate-900"
         />

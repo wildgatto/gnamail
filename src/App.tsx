@@ -13,6 +13,7 @@ import {
   type MessageListItem,
 } from "./components/MessageList/MessageList";
 import { ReadingPane } from "./components/ReadingPane/ReadingPane";
+import { Composer, type ComposerDraft } from "./components/Composer/Composer";
 
 const PAGE_LIMIT = 50;
 
@@ -47,6 +48,47 @@ export function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [composerDraft, setComposerDraft] = useState<ComposerDraft | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const saved = Number(window.localStorage.getItem("gnamail.sidebarWidth"));
+    return Number.isFinite(saved) && saved >= 160 && saved <= 380 ? saved : 220;
+  });
+  const [listWidth, setListWidth] = useState<number>(() => {
+    const saved = Number(window.localStorage.getItem("gnamail.listWidth"));
+    return Number.isFinite(saved) && saved >= 240 && saved <= 560 ? saved : 340;
+  });
+
+  useEffect(() => {
+    window.localStorage.setItem("gnamail.sidebarWidth", String(sidebarWidth));
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    window.localStorage.setItem("gnamail.listWidth", String(listWidth));
+  }, [listWidth]);
+
+  const startResize = useCallback(
+    (pane: "sidebar" | "list", e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startSize = pane === "sidebar" ? sidebarWidth : listWidth;
+      const onMove = (ev: MouseEvent) => {
+        const delta = ev.clientX - startX;
+        if (pane === "sidebar") {
+          setSidebarWidth(Math.min(380, Math.max(160, startSize + delta)));
+        } else {
+          setListWidth(Math.min(560, Math.max(240, startSize + delta)));
+        }
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [sidebarWidth, listWidth]
+  );
 
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -233,10 +275,155 @@ export function App() {
     [messages, selectedMessageId]
   );
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast(null), 2000);
-  };
+  }, []);
+
+  const handleMarkRead = useCallback(
+    async (messageId: number, isRead: boolean, toastMsg?: string) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, is_read: isRead } : m))
+      );
+      try {
+        await invoke("mark_message_read", { messageId, isRead });
+        if (toastMsg) showToast(toastMsg);
+        void loadFolders();
+      } catch (err) {
+        setError(String(err));
+      }
+    },
+    [loadFolders, showToast]
+  );
+
+  const handleToggleFlag = useCallback(
+    async (messageId: number, nextFlagged: boolean) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId ? { ...m, is_flagged: nextFlagged } : m
+        )
+      );
+      try {
+        await invoke("toggle_message_flag", {
+          messageId,
+          isFlagged: nextFlagged,
+        });
+        showToast(nextFlagged ? "Flagged message" : "Unflagged message");
+      } catch (err) {
+        setError(String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const removeMessageOptimistically = useCallback((messageId: number) => {
+    setMessages((prev) => {
+      const idx = prev.findIndex((m) => m.id === messageId);
+      const next = prev.filter((m) => m.id !== messageId);
+      setSelectedMessageId((curr) => {
+        if (curr !== messageId) return curr;
+        return next[Math.min(idx, next.length - 1)]?.id ?? null;
+      });
+      return next;
+    });
+  }, []);
+
+  const handleArchiveMessage = useCallback(
+    async (messageId: number) => {
+      removeMessageOptimistically(messageId);
+      try {
+        await invoke("archive_message", { messageId });
+        showToast("Archived");
+        void loadFolders();
+      } catch (err) {
+        setError(String(err));
+      }
+    },
+    [loadFolders, removeMessageOptimistically, showToast]
+  );
+
+  const handleDeleteMessage = useCallback(
+    async (messageId: number) => {
+      removeMessageOptimistically(messageId);
+      try {
+        await invoke("delete_message", { messageId });
+        showToast("Moved to Trash");
+        void loadFolders();
+      } catch (err) {
+        setError(String(err));
+      }
+    },
+    [loadFolders, removeMessageOptimistically, showToast]
+  );
+
+  const openComposer = useCallback(() => {
+    const defaultAccount = accounts[0];
+    if (!defaultAccount) {
+      setAddError(null);
+      setShowAddModal(true);
+      return;
+    }
+    setComposerDraft({
+      accountId: defaultAccount.id,
+      to: "",
+      cc: "",
+      bcc: "",
+      subject: "",
+      bodyText: "",
+      modeLabel: "New Message",
+    });
+  }, [accounts]);
+
+  const openReplyComposer = useCallback(
+    (mode: "reply" | "reply_all" | "forward") => {
+      if (!selectedMessage) return;
+      const acctId =
+        "account_id" in selectedMessage &&
+        typeof selectedMessage.account_id === "number"
+          ? selectedMessage.account_id
+          : accounts[0]?.id;
+      if (!acctId) return;
+
+      const baseSubject = selectedMessage.subject || "";
+      const quoted = `\n\n--- On ${selectedMessage.date_utc}, ${selectedMessage.from_addr} wrote: ---\n${selectedMessage.snippet ? `> ${selectedMessage.snippet}` : ""}`;
+
+      if (mode === "forward") {
+        const subject = baseSubject.toLowerCase().startsWith("fwd:")
+          ? baseSubject
+          : `Fwd: ${baseSubject}`;
+        setComposerDraft({
+          accountId: acctId,
+          to: "",
+          cc: "",
+          bcc: "",
+          subject,
+          bodyText: quoted,
+          modeLabel: "Forward Message",
+        });
+      } else {
+        const subject = baseSubject.toLowerCase().startsWith("re:")
+          ? baseSubject
+          : `Re: ${baseSubject}`;
+        setComposerDraft({
+          accountId: acctId,
+          to: selectedMessage.from_addr,
+          cc: "",
+          bcc: "",
+          subject,
+          bodyText: quoted,
+          modeLabel: mode === "reply_all" ? "Reply All" : "Reply",
+        });
+      }
+    },
+    [accounts, selectedMessage]
+  );
+
+  // Automatically mark unread message as read when opened
+  useEffect(() => {
+    if (selectedMessage && !selectedMessage.is_read) {
+      void handleMarkRead(selectedMessage.id, true);
+    }
+  }, [selectedMessage?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -261,19 +448,38 @@ export function App() {
             ? Math.min(messages.length - 1, idx + 1)
             : Math.max(0, idx - 1);
         setSelectedMessageId(messages[nextIdx].id);
+      } else if (e.key === "c") {
+        openComposer();
       } else if (e.key === "r" && selectedMessage) {
-        showToast(`Reply stub: ${selectedMessage.subject}`);
+        openReplyComposer("reply");
+      } else if (e.key === "e" && selectedMessage) {
+        void handleArchiveMessage(selectedMessage.id);
+      } else if (e.key === "u" && selectedMessage) {
+        void handleMarkRead(
+          selectedMessage.id,
+          !selectedMessage.is_read,
+          selectedMessage.is_read ? "Marked unread" : "Marked read"
+        );
       } else if (
         (e.key === "Delete" || e.key === "Backspace") &&
         selectedMessage
       ) {
-        showToast(`Delete stub: UID #${selectedMessage.uid}`);
+        void handleDeleteMessage(selectedMessage.id);
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [messages, selectedMessageId, selectedMessage]);
+  }, [
+    messages,
+    selectedMessageId,
+    selectedMessage,
+    handleArchiveMessage,
+    handleDeleteMessage,
+    handleMarkRead,
+    openComposer,
+    openReplyComposer,
+  ]);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -299,7 +505,15 @@ export function App() {
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 grid-cols-[220px_340px_1fr]">
+      <div
+        className="grid min-h-0 flex-1"
+        style={{
+          gridTemplateColumns:
+            activeSection === "mail"
+              ? `${sidebarWidth}px 4px ${listWidth}px 4px minmax(0, 1fr)`
+              : `${sidebarWidth}px 4px minmax(0, 1fr)`,
+        }}
+      >
         <Sidebar
           accounts={accounts}
           folders={folders}
@@ -311,6 +525,14 @@ export function App() {
             setAddError(null);
             setShowAddModal(true);
           }}
+          onCompose={openComposer}
+        />
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          onMouseDown={(e) => startResize("sidebar", e)}
+          className="cursor-col-resize bg-slate-200 transition-colors hover:bg-blue-400 dark:bg-slate-800 dark:hover:bg-blue-600"
         />
 
         {activeSection === "mail" ? (
@@ -319,31 +541,90 @@ export function App() {
               messages={messages}
               selectedMessageId={selectedMessageId}
               onSelect={setSelectedMessageId}
+              onToggleFlag={handleToggleFlag}
               searchQuery={searchQuery}
               onSearchChange={setSearchQuery}
               searchInputRef={searchInputRef}
               loading={loading}
+              loadingOlder={loadingOlder}
+              onLoadOlder={
+                selectedFolder !== "UNIFIED_INBOX"
+                  ? async () => {
+                      setLoadingOlder(true);
+                      try {
+                        const fetched = await invoke<number>(
+                          "load_older_messages",
+                          { folderId: selectedFolder }
+                        );
+                        showToast(
+                          fetched > 0
+                            ? `Loaded ${fetched} older messages`
+                            : "No older messages"
+                        );
+                        const latest = await loadFolders();
+                        await loadMessagesForSelection(
+                          selectedFolder,
+                          latest,
+                          debouncedQuery
+                        );
+                      } catch (err) {
+                        setError(String(err));
+                      } finally {
+                        setLoadingOlder(false);
+                      }
+                    }
+                  : undefined
+              }
+            />
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              onMouseDown={(e) => startResize("list", e)}
+              className="cursor-col-resize bg-slate-200 transition-colors hover:bg-blue-400 dark:bg-slate-800 dark:hover:bg-blue-600"
             />
             <ReadingPane
               message={selectedMessage}
-              onReply={() =>
+              onReply={() => openReplyComposer("reply")}
+              onReplyAll={() => openReplyComposer("reply_all")}
+              onForward={() => openReplyComposer("forward")}
+              onToggleUnread={() =>
                 selectedMessage &&
-                showToast(`Reply stub: ${selectedMessage.subject}`)
+                void handleMarkRead(
+                  selectedMessage.id,
+                  !selectedMessage.is_read,
+                  selectedMessage.is_read ? "Marked unread" : "Marked read"
+                )
+              }
+              onArchive={() =>
+                selectedMessage && void handleArchiveMessage(selectedMessage.id)
               }
               onDelete={() =>
-                selectedMessage &&
-                showToast(`Delete stub: UID #${selectedMessage.uid}`)
+                selectedMessage && void handleDeleteMessage(selectedMessage.id)
               }
+              onToast={showToast}
             />
           </>
         ) : (
-          <div className="col-span-2 flex items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+          <div className="flex items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-900 dark:text-slate-400">
             {activeSection === "calendar"
               ? "Calendar view (Week 3 — CalDAV / iCalendar)"
               : "Contacts view (upcoming)"}
           </div>
         )}
       </div>
+
+      {composerDraft && (
+        <Composer
+          accounts={accounts}
+          initialDraft={composerDraft}
+          onClose={() => setComposerDraft(null)}
+          onSent={() => {
+            setComposerDraft(null);
+            showToast("Message sent");
+            void loadFolders();
+          }}
+        />
+      )}
 
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
